@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+
+# 編輯器/工具暫存
+*.swp
+*~
+.idea/
+.vscode/
+
+# 本機測試腳本（不需要部署）
+test-*.py
+test-*.mjs

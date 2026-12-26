@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>附近吃什麼｜美食轉盤</title>
+  <meta name="description" content="附近的美食轉盤：從 OpenStreetMap 即時查詢你所在位置的餐廳、速食、咖啡與甜點，轉一下決定今天吃什麼。">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbf3e7">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#191210">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='0.9em' font-size='90'%3E%F0%9F%8D%9C%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="container">
+
+    <header class="site-header">
+      <div class="header-row">
+        <h1>🍜 附近吃什麼</h1>
+        <button id="theme-btn" class="btn-icon" type="button" aria-pressed="false">🌙 深色</button>
+      </div>
+      <p class="tagline">轉一下輪盤，決定今天附近要吃什麼</p>
+    </header>
+
+    <main>
+      <!-- ===== 搜尋條件 ===== -->
+      <section class="panel controls" aria-label="搜尋條件">
+        <div class="loc-row">
+          <button id="geo-btn" class="btn" type="button">📍 使用目前位置</button>
+          <form id="addr-form" class="addr-form" autocomplete="off">
+            <label class="sr-only" for="addr-input">地址</label>
+            <input id="addr-input" type="text" placeholder="輸入地址，例如：高雄市苓雅區五福一路" spellcheck="false">
+            <button type="submit">🔍 查詢</button>
+          </form>
+        </div>
+        <p id="loc-label" class="loc-label">尚未設定位置 — 請使用目前位置或輸入地址</p>
+
+        <div class="control-group">
+          <span class="group-label" id="radius-label">搜尋範圍</span>
+          <div class="chip-row" id="radius-row" role="group" aria-labelledby="radius-label">
+            <button class="chip" type="button" data-radius="500" aria-pressed="false">500 公尺</button>
+            <button class="chip" type="button" data-radius="800" aria-pressed="true">800 公尺</button>
+            <button class="chip" type="button" data-radius="1200" aria-pressed="false">1.2 公里</button>
+            <button class="chip" type="button" data-radius="1500" aria-pressed="false">1.5 公里</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="group-label" id="category-label">想吃什麼</span>
+          <div class="chip-row" id="category-row" role="group" aria-labelledby="category-label">
+            <button class="chip" type="button" data-category="all" aria-pressed="true">全部</button>
+            <button class="chip" type="button" data-category="meal" aria-pressed="false">🍚 正餐</button>
+            <button class="chip" type="button" data-category="dessert" aria-pressed="false">☕ 咖啡甜點</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="layout">
+        <!-- ===== 輪盤 ===== -->
+        <section class="panel wheel-section" aria-label="美食輪盤">
+          <div class="wheel-wrap">
+            <div class="pointer" aria-hidden="true"></div>
+            <canvas id="wheel" role="img" aria-label="美食輪盤"></canvas>
+          </div>
+
+          <div class="spin-area">
+            <button id="spin-btn" class="btn-spin" type="button" disabled>🎡 轉！</button>
+            <button id="respin-btn" class="btn-ghost" type="button" hidden>不服氣再轉一次</button>
+          </div>
+
+          <p id="few-hint" class="hint" hidden>這個條件下的店家少於 2 家，輪盤先休息吧——試試加大搜尋範圍或切換種類。</p>
+
+          <div id="result-card" class="result-card" hidden aria-live="polite">
+            <p class="result-eyebrow">今天吃這個 👇</p>
+            <p id="result-name" class="result-name"></p>
+            <div id="result-badges" class="badges"></div>
+          </div>
+
+          <div id="status" class="status" role="status"></div>
+        </section>
+
+        <!-- ===== 清單 ===== -->
+        <section class="panel list-panel" aria-label="附近清單">
+          <h2>附近清單 <span id="place-count" class="count">0</span> 家</h2>
+          <p class="list-sub">依距離排序</p>
+          <ul id="place-list" class="place-list"></ul>
+        </section>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <p>資料來源：OpenStreetMap · 餐廳查詢由 Overpass API 即時取得 · 地址查詢由 Nominatim 提供</p>
+      <p>地圖資料 © OpenStreetMap contributors，依 ODbL（Open Database License）授權利用。</p>
+    </footer>
+
+  </div>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <noscript><p style="text-align:center;padding:20px">這個網站需要啟用 JavaScript 才能運作。</p></noscript>
+
+  <script>
+    // 預先設定主題，避免深色模式使用者看到瞬間的淺色閃光。邏輯與 app.js 的 applyTheme() 一致。
+    (function () {
+      try {
+        var saved = JSON.parse(localStorage.getItem('nearby-eats.v1') || '{}');
+        var t = saved.theme;
+        var dark = t === 'dark' || (t !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      } catch (e) { /* 忽略：Storage 不可用時維持預設 */ }
+    })();
+  </script>
+  <script src="app.js"></script>
+</body>
+</html>

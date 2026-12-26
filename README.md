@@ -1,0 +1,46 @@
+# 附近吃什麼 🍜
+
+一個純靜態的「附近美食轉盤」網頁應用：從 OpenStreetMap 的 Overpass API 即時抓取使用者所在位置的餐廳、速食、咖啡廳與冰淇淋店，用轉盤隨機決定今天要吃什麼。
+
+## 功能
+
+- 🎡 **美食轉盤**：Canvas 繪製的圓形轉盤，最多可承載 200 家店家；轉動後減速停在隨機一家，並顯示店名、類型、料理與距離。
+- 🗂️ **分類過濾**：全部／正餐／咖啡甜點（純前端過濾，切換時不重新打 API）。
+- 📏 **搜尋半徑**：500／800／1200／1500 公尺，切換會重新抓取資料。
+- 📍 **位置**：完全由使用者提供 — 可用「使用目前位置」（瀏覽器定位）或輸入地址（Nominatim geocoding）設定；位置存於 localStorage，下次開啟沿用。程式碼中不含任何硬編碼座標。
+- 💾 **離線快取**：結果存於 localStorage，開啟時先顯示上次結果，再於背景靜默更新。
+- 🌙 **深色模式**：跟隨系統偏好，也可手動切換。
+- 🈶 **全繁體中文介面**、行動優先的響應式版面、暖色（橘/琥珀）配色。
+
+## 如何本機執行
+
+不需要任何建置步驟或相依套件：
+
+1. **直接開啟**：用瀏覽器打開 `index.html` 即可（file:// 可正常運作）。
+2. **本地伺服**（建議，定位與某些瀏覽器行為在 http 環境下較完整）：
+
+   ```bash
+   cd nearby-eats
+   python3 -m http.server 8000
+   ```
+
+   然後瀏覽 <http://localhost:8000/>。
+
+## 如何部署
+
+純靜態檔案（`index.html`、`styles.css`、`app.js`），任何靜態主機都可直接部署：
+
+- **GitHub Pages**：把這三個檔案推到 repository，在 Settings → Pages 選擇分支與根目錄即可。
+- 或其他任何靜態託管（Netlify、Cloudflare Pages、nginx…），無需建置指令。
+
+## 資料來源與 Attribution
+
+- 餐廳/地點資料：[OpenStreetMap Overpass API](https://overpass-api.de/)（主要端點為 overpass.kumi.systems，備援為 overpass-api.de）。
+- 地址 geocoding：[Nominatim](https://nominatim.openstreetmap.org/)。
+- 地圖資料 © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors，依 [ODbL](https://www.openstreetmap.org/copyright)（Open Database License）授權利用。
+
+## 備註
+
+- 隱私設計：座標只在執行期由瀏覽器定位或 Nominatim 取得，不存在任何預設／硬編碼位置。尚未設定位置時，app 不會抓取任何資料，並顯示「尚未設定位置」提示；一經設定（定位或地址查詢）會存入 localStorage，下次開啟沿用並自動抓取。
+- Overpass API 尖峰時刻容易逾時，程式已內建：55 秒 AbortController 逾時、最多 3 次嘗試（主要/備援端點輪替）、每次間隔約 4 秒，全失敗時顯示友好錯誤與「重試」按鈕。
+- 智慧預設分類（依時段選正餐/咖啡甜點）為獨立函式 `smartDefaultCategory()`，可安全移除；使用者手動選過分類後永遠以手動選擇為準。

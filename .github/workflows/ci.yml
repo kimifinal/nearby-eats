@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 載入程式碼
+        uses: actions/checkout@v4
+
+      - name: 設定 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: JS 語法檢查（node --check）
+        run: node --check app.js
+
+      - name: 檢查 index.html 引用的靜態資源存在
+        run: |
+          set -eu
+          # 取出 index.html 中 src/href 引用的本地檔案（排除資料 URI 與外部連結）
+          refs=$(grep -oE '(src|href)="[^"]+"' index.html \
+            | sed -E 's/^(src|href)="//; s/"$//' \
+            | grep -vE '^(data:|https?:|//|#)' || true)
+          if [ -z "$refs" ]; then
+            echo '::error::index.html 沒有找到任何本地資源引用'
+            exit 1
+          fi
+          status=0
+          while IFS= read -r f; do
+            if [ -f "$f" ]; then
+              echo "OK: $f 存在"
+            else
+              echo "::error::缺少資源檔：$f"
+              status=1
+            fi
+          done <<< "$refs"
+          exit $status
+
+      - name: 隱私檢查 — 禁止硬編碼經緯度數字（全 repo 掃描）
+        run: |
+          if grep -rnE --exclude-dir=.git --binary-files=without-match "\b(lat|lon|latitude|longitude)\b[\"']?[[:space:]]*[:=][[:space:]]*-?[0-9]" .; then
+            echo '::error::偵測到硬編碼座標數字，請移除（座標只可來自執行期的定位或 Nominatim）'
+            exit 1
+          fi
+          echo 'OK：未偵測到硬編碼座標'

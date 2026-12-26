@@ -1,0 +1,859 @@
+/* ==========================================================================
+   附近吃什麼 — app.js
+   純靜態、無相依：直接以 <script src="app.js"> 載入（file:// 亦可執行）。
+   資料來源：OpenStreetMap Overpass API（餐廳）＋ Nominatim（地址 geocoding）。
+   ========================================================================== */
+'use strict';
+
+/* --------------------------------------------------------------------------
+ * 設定（單一來源：所有常數集中於此）
+ * ------------------------------------------------------------------------ */
+const CONFIG = {
+  // 隱私說明：本程式不含任何硬編碼座標；位置只在執行期由瀏覽器定位或 Nominatim 取得。
+  // Overpass 端點：第一個為主要，其後為備援（重試時輪流使用）
+  OVERPASS_ENDPOINTS: [
+    'https://overpass.kumi.systems/api/interpreter',
+    'https://overpass-api.de/api/interpreter',
+  ],
+  OVERPASS_TIMEOUT_MS: 55000,    // 單次請求 AbortController 逾時
+  OVERPASS_MAX_ATTEMPTS: 3,      // 總共最多嘗試 3 次（含主要端點）
+  OVERPASS_RETRY_DELAY_MS: 4000, // 重試前的等待時間
+
+  NOMINATIM_URL: 'https://nominatim.openstreetmap.org/search',
+
+  STORAGE_KEY: 'nearby-eats.v1',
+  STORAGE_VERSION: 1,
+
+  DEFAULT_RADIUS: 800,
+  RADII: [500, 800, 1200, 1500],
+
+  // amenity → 中文標籤
+  AMENITY_LABELS: {
+    restaurant: '餐廳',
+    fast_food: '速食',
+    cafe: '咖啡／茶',
+    food_court: '美食街',
+    ice_cream: '冰淇淋',
+  },
+
+  // 分類定義（純前端過濾，不再打 API）
+  CATEGORIES: {
+    all:     { label: '全部',     amenities: null },
+    meal:    { label: '正餐',     amenities: ['restaurant', 'fast_food', 'food_court'] },
+    dessert: { label: '咖啡甜點', amenities: ['cafe', 'ice_cream'] },
+  },
+
+  // 轉盤動畫
+  SPIN_DURATION_MS: 4200,
+  SPIN_FULL_TURNS: 5,
+};
+
+/* Overpass 查詢模板（替換 {RADIUS}、{LAT}、{LON}） */
+const OVERPASS_QUERY_TEMPLATE =
+  '[out:json][timeout:50];' +
+  '(node["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:{RADIUS},{LAT},{LON});' +
+  'way["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:{RADIUS},{LAT},{LON}););' +
+  'out center 200;';
+
+/* 轉盤調色盤（暖色系，深淺相間提高相鄰扇形對比） */
+const WHEEL_PALETTE = [
+  '#e8590c', '#f59f00', '#d9480f', '#f08c00',
+  '#c2255c', '#e67700', '#fa5252', '#f76707',
+  '#b34700', '#fcc419', '#e03131', '#f08c00',
+];
+
+/* Canvas 用字型（含中文堆疊） */
+const CANVAS_FONT = '-apple-system, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif';
+
+/* --------------------------------------------------------------------------
+ * 狀態
+ * ------------------------------------------------------------------------ */
+const state = {
+  location: null,         // 目前位置；尚未設定時為 null（座標僅來自執行期的定位或 Nominatim）
+  radius: CONFIG.DEFAULT_RADIUS,
+  category: 'all',
+  categoryTouched: false, // 使用者是否手動選過分類（手動選擇優先於智慧預設）
+  places: [],             // 全部據點（已濾除無名、已算距離、依距離排序）
+  fetchedAt: 0,           // 最近一次成功抓取時間（ms）
+  fromCache: false,       // 目前清單是否來自 localStorage 快取
+  loading: false,
+  error: null,            // 最近一次抓取錯誤（字串）
+  spinning: false,
+  winnerIndex: -1,        // 轉盤結果在「目前過濾清單」中的索引（-1 = 無）
+  wheelRotation: 0,       // 轉盤目前角度（度）
+  theme: null,            // 'light' | 'dark' | null（跟隨系統）
+};
+
+/* --------------------------------------------------------------------------
+ * 小工具
+ * ------------------------------------------------------------------------ */
+const $ = (sel) => document.querySelector(sel);
+
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000; // 地球半徑（公尺）
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+function formatDistance(meters) {
+  if (meters < 1000) return '約 ' + Math.round(meters / 10) * 10 + ' 公尺';
+  return '約 ' + (meters / 1000).toFixed(1) + ' 公里';
+}
+
+function formatTime(ts) {
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function prefersReducedMotion() {
+  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+let toastTimer = null;
+function showToast(message) {
+  const el = $('#toast');
+  el.textContent = message;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
+}
+
+/* --------------------------------------------------------------------------
+ * localStorage 持久化
+ * ------------------------------------------------------------------------ */
+function saveState() {
+  try {
+    localStorage.setItem(CONFIG.STORAGE_KEY, JSON.stringify({
+      version: CONFIG.STORAGE_VERSION,
+      location: state.location,
+      radius: state.radius,
+      category: state.category,
+      categoryTouched: state.categoryTouched,
+      places: state.places,
+      fetchedAt: state.fetchedAt,
+      theme: state.theme,
+    }));
+  } catch (e) { /* 儲存空間不可用時忽略 */ }
+}
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(CONFIG.STORAGE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || data.version !== CONFIG.STORAGE_VERSION) return null;
+    return data;
+  } catch (e) {
+    return null;
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * 智慧預設分類（可獨立移除：只依賴 CONFIG.CATEGORIES 的按鍵）
+ * 11:00–14:00 與 17:00–20:00 → 正餐；14:00–17:00 → 咖啡甜點；其餘 → 全部。
+ * 使用者若手動選過分類（categoryTouched），永遠以手動選擇為準。
+ * ------------------------------------------------------------------------ */
+function smartDefaultCategory() {
+  const h = new Date().getHours();
+  if ((h >= 11 && h < 14) || (h >= 17 && h < 20)) return 'meal';
+  if (h >= 14 && h < 17) return 'dessert';
+  return 'all';
+}
+
+/* --------------------------------------------------------------------------
+ * Overpass 資料層
+ * ------------------------------------------------------------------------ */
+function buildOverpassQuery(radius, lat, lon) {
+  return OVERPASS_QUERY_TEMPLATE
+    .replace('{RADIUS}', String(radius))
+    .replace('{LAT}', lat.toFixed(6))
+    .replace('{LON}', lon.toFixed(6));
+}
+
+async function fetchOverpassOnce(endpoint, query) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CONFIG.OVERPASS_TIMEOUT_MS);
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'data=' + encodeURIComponent(query),
+      signal: controller.signal,
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const text = await resp.text();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch (e) {
+      throw new Error('回應不是有效的 JSON');
+    }
+    if (!json || !Array.isArray(json.elements)) throw new Error('回應格式不符');
+    return json;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 抓取附近據點：最多 CONFIG.OVERPASS_MAX_ATTEMPTS 次嘗試，
+ * 端點依序輪替（主要 → 備援 → 主要），每次失敗後等待約 4 秒。
+ */
+async function fetchOverpassWithRetry(query) {
+  let lastError = null;
+  for (let attempt = 0; attempt < CONFIG.OVERPASS_MAX_ATTEMPTS; attempt++) {
+    const endpoint = CONFIG.OVERPASS_ENDPOINTS[attempt % CONFIG.OVERPASS_ENDPOINTS.length];
+    try {
+      return await fetchOverpassOnce(endpoint, query);
+    } catch (err) {
+      lastError = err;
+      if (attempt < CONFIG.OVERPASS_MAX_ATTEMPTS - 1) {
+        await sleep(CONFIG.OVERPASS_RETRY_DELAY_MS);
+      }
+    }
+  }
+  throw lastError || new Error('Overpass 連線失敗');
+}
+
+/** 解析 Overpass elements → 據點陣列（無名略過、補距離、依距離排序） */
+function parsePlaces(json, origin) {
+  const places = [];
+  for (const el of json.elements || []) {
+    const tags = el.tags;
+    if (!tags || !tags.name) continue; // 略過沒有名字的設施
+
+    let lat, lon;
+    if (typeof el.lat === 'number' && typeof el.lon === 'number') {
+      lat = el.lat;
+      lon = el.lon;
+    } else if (el.center && typeof el.center.lat === 'number') {
+      lat = el.center.lat;
+      lon = el.center.lon;
+    } else {
+      continue; // 無座標可用，略過
+    }
+
+    places.push({
+      id: el.type + '/' + el.id,
+      name: String(tags.name),
+      amenity: tags.amenity || '',
+      cuisine: tags.cuisine || '',
+      lat,
+      lon,
+      distance: haversineMeters(origin.lat, origin.lon, lat, lon),
+    });
+  }
+  places.sort((a, b) => a.distance - b.distance);
+  return places;
+}
+
+/* --------------------------------------------------------------------------
+ * Nominatim 地址 geocoding
+ * ------------------------------------------------------------------------ */
+async function geocodeAddress(address) {
+  const url = CONFIG.NOMINATIM_URL + '?format=json&limit=1&q=' + encodeURIComponent(address);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const resp = await fetch(url, { signal: controller.signal });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const results = await resp.json();
+    if (!Array.isArray(results) || results.length === 0) return null;
+    return { lat: parseFloat(results[0].lat), lon: parseFloat(results[0].lon) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * 資料刷新（位置／半徑改變時呼叫）
+ * ------------------------------------------------------------------------ */
+async function refreshPlaces() {
+  if (state.loading) return;
+  if (!state.location) {
+    // 尚未設定位置：不抓取任何資料，顯示設定提示
+    state.places = [];
+    state.error = null;
+    renderAll();
+    return;
+  }
+  state.loading = true;
+  state.error = null;
+  state.winnerIndex = -1;
+  hideResult();
+  renderAll();
+
+  const query = buildOverpassQuery(state.radius, state.location.lat, state.location.lon);
+  try {
+    const json = await fetchOverpassWithRetry(query);
+    state.places = parsePlaces(json, state.location);
+    state.fetchedAt = Date.now();
+    state.fromCache = false;
+    saveState();
+  } catch (err) {
+    state.error = (err && err.message) ? err.message : '連線失敗';
+  } finally {
+    state.loading = false;
+    renderAll();
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * 過濾與渲染
+ * ------------------------------------------------------------------------ */
+function filteredPlaces() {
+  const cat = CONFIG.CATEGORIES[state.category] || CONFIG.CATEGORIES.all;
+  if (!cat.amenities) return state.places;
+  return state.places.filter((p) => cat.amenities.indexOf(p.amenity) !== -1);
+}
+
+function renderAll() {
+  renderList();
+  renderWheel();
+  renderStatus();
+  updateSpinButtons();
+}
+
+function renderList() {
+  const ul = $('#place-list');
+  const places = filteredPlaces();
+  $('#place-count').textContent = String(places.length);
+  ul.textContent = '';
+
+  if (state.loading && places.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'list-empty';
+    li.textContent = '正在載入附近的美食…';
+    ul.appendChild(li);
+    return;
+  }
+
+  if (places.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'list-empty';
+    if (!state.location) {
+      li.textContent = '尚未設定位置 — 請使用目前位置或輸入地址';
+    } else {
+      li.textContent = state.error
+        ? '尚未取得資料，請重試。'
+        : '這個條件附近沒有找到店家，試試加大搜尋範圍或切換種類。';
+    }
+    ul.appendChild(li);
+    return;
+  }
+
+  places.forEach((p, i) => {
+    const li = document.createElement('li');
+    li.className = 'place-item' + (i === state.winnerIndex ? ' winner' : '');
+
+    const name = document.createElement('span');
+    name.className = 'place-name';
+    name.textContent = p.name;
+
+    const meta = document.createElement('span');
+    meta.className = 'place-meta';
+    const label = CONFIG.AMENITY_LABELS[p.amenity] || p.amenity || '店家';
+    meta.textContent = label + '・' + formatDistance(p.distance);
+
+    li.appendChild(name);
+    li.appendChild(meta);
+    ul.appendChild(li);
+  });
+}
+
+function renderStatus() {
+  const el = $('#status');
+  el.textContent = '';
+  el.classList.toggle('error', Boolean(state.error) && !state.loading);
+
+  if (!state.location) {
+    const text = document.createElement('span');
+    text.textContent = '尚未設定位置 — 請使用目前位置或輸入地址';
+    el.appendChild(text);
+    return;
+  }
+
+  if (state.loading) {
+    const spinner = document.createElement('span');
+    spinner.className = 'spinner';
+    const text = document.createElement('span');
+    text.textContent = '正在附近搜尋美食…';
+    el.appendChild(spinner);
+    el.appendChild(text);
+    return;
+  }
+
+  if (state.error) {
+    const text = document.createElement('span');
+    text.textContent = '😢 無法取得資料（' + state.error + '）。';
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'btn-retry';
+    retry.textContent = '重試';
+    retry.addEventListener('click', refreshPlaces);
+    el.appendChild(text);
+    el.appendChild(retry);
+    return;
+  }
+
+  const places = filteredPlaces();
+  const text = document.createElement('span');
+  const prefix = state.fromCache ? '（快取資料，更新中…）找到 ' : '找到 ';
+  text.textContent = prefix + places.length + ' 家' +
+    (state.category === 'all' ? '' : '（' + CONFIG.CATEGORIES[state.category].label + '）') +
+    (state.fetchedAt ? '・更新於 ' + formatTime(state.fetchedAt) : '');
+  el.appendChild(text);
+}
+
+function updateSpinButtons() {
+  const enough = filteredPlaces().length >= 2;
+  $('#spin-btn').disabled = state.loading || state.spinning || !enough;
+  $('#respin-btn').hidden = state.spinning || state.winnerIndex < 0 || !enough;
+  $('#few-hint').hidden = enough || state.loading || !state.location;
+}
+
+/* --------------------------------------------------------------------------
+ * 轉盤（Canvas）
+ * ------------------------------------------------------------------------ */
+function cssVar(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
+
+function drawWheel() {
+  const canvas = $('#wheel');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const places = filteredPlaces();
+
+  const cssSize = canvas.clientWidth || 320;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(cssSize * dpr);
+  canvas.height = Math.round(cssSize * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const w = cssSize;
+  const h = cssSize;
+  const cx = w / 2;
+  const cy = h / 2;
+  const radius = Math.min(cx, cy) - 6;
+  const hubRadius = Math.max(26, radius * 0.16);
+
+  ctx.clearRect(0, 0, w, h);
+
+  const surface = cssVar('--surface', '#ffffff');
+  const textCol = cssVar('--text', '#3a2a1a');
+  const borderCol = cssVar('--border', '#ead9c2');
+  const primary = cssVar('--primary', '#e8590c');
+
+  // 外圈
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius + 3, 0, Math.PI * 2);
+  ctx.fillStyle = borderCol;
+  ctx.fill();
+
+  if (places.length === 0) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.fillStyle = surface;
+    ctx.fill();
+    ctx.fillStyle = textCol;
+    ctx.font = '600 15px ' + CANVAS_FONT;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const emptyText = !state.location
+      ? '尚未設定位置'
+      : (state.loading ? '載入中…' : '目前沒有資料');
+    ctx.fillText(emptyText, cx, cy);
+    return;
+  }
+
+  const seg = (Math.PI * 2) / places.length;
+  const start = -Math.PI / 2; // 第一格由正上方開始
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate((state.wheelRotation * Math.PI) / 180);
+
+  for (let i = 0; i < places.length; i++) {
+    const a0 = start + i * seg;
+    const a1 = a0 + seg;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, radius, a0, a1);
+    ctx.closePath();
+    ctx.fillStyle = WHEEL_PALETTE[i % WHEEL_PALETTE.length];
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+    ctx.lineWidth = places.length > 60 ? 0.5 : 1;
+    ctx.stroke();
+
+    // 中獎高亮
+    if (i === state.winnerIndex && !state.spinning) {
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, radius, a0, a1);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
+
+    // 標籤：扇形夠大時沿半徑繪製店名
+    if (places.length <= 60 && seg > 0.09) {
+      const mid = a0 + seg / 2;
+      ctx.save();
+      ctx.rotate(mid);
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      const fontSize = Math.max(9, Math.min(14, radius * 0.055));
+      ctx.font = '600 ' + fontSize + 'px ' + CANVAS_FONT;
+      ctx.fillStyle = '#ffffff';
+      ctx.shadowColor = 'rgba(0,0,0,0.45)';
+      ctx.shadowBlur = 3;
+      const maxLen = radius - hubRadius - 14;
+      let label = places[i].name;
+      while (label.length > 1 && ctx.measureText(label).width > maxLen) {
+        label = label.slice(0, -1);
+      }
+      if (label !== places[i].name) label = label.slice(0, -1) + '…';
+      ctx.fillText(label, radius - 10, 0);
+      ctx.restore();
+    }
+  }
+  ctx.restore();
+
+  // 中心圓 hub
+  ctx.beginPath();
+  ctx.arc(cx, cy, hubRadius, 0, Math.PI * 2);
+  ctx.fillStyle = surface;
+  ctx.fill();
+  ctx.strokeStyle = primary;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.font = Math.round(hubRadius * 0.95) + 'px serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('🍜', cx, cy + 1);
+}
+
+function renderWheel() {
+  drawWheel();
+}
+
+/* --------------------------------------------------------------------------
+ * 轉盤動畫與結果
+ * ------------------------------------------------------------------------ */
+function spinWheel() {
+  const places = filteredPlaces();
+  if (state.spinning || places.length < 2) return;
+
+  state.spinning = true;
+  state.winnerIndex = -1;
+  hideResult();
+  updateSpinButtons();
+
+  const n = places.length;
+  const segDeg = 360 / n;
+  const target = Math.floor(Math.random() * n);
+  // 指針在正上方：讓第 target 格的中心轉到正上方
+  const jitter = (Math.random() - 0.5) * segDeg * 0.7; // 落在格內隨機位置
+  const deltaNeeded = -(target + 0.5) * segDeg + jitter;
+  const current = ((state.wheelRotation % 360) + 360) % 360;
+  // 目標角度需與目前角度同餘，並加上數圈完整旋轉
+  let targetAngle = deltaNeeded;
+  while (targetAngle < current) targetAngle += 360;
+  const totalDelta = CONFIG.SPIN_FULL_TURNS * 360 + (targetAngle - current);
+
+  const duration = prefersReducedMotion() ? 400 : CONFIG.SPIN_DURATION_MS;
+  const startRot = state.wheelRotation;
+  const finalRot = startRot + totalDelta;
+  const t0 = performance.now();
+  let done = false;
+
+  function finish() {
+    if (done) return;
+    done = true;
+    state.wheelRotation = finalRot;
+    state.spinning = false;
+    state.winnerIndex = target;
+    drawWheel();
+    renderList();
+    showResult(places[target]);
+    updateSpinButtons();
+  }
+
+  function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+
+  function frame(now) {
+    if (done) return;
+    const t = Math.min(1, (now - t0) / duration);
+    state.wheelRotation = startRot + totalDelta * easeOutCubic(t);
+    drawWheel();
+    if (t < 1) {
+      requestAnimationFrame(frame);
+    } else {
+      finish();
+    }
+  }
+  requestAnimationFrame(frame);
+
+  // 保底機制：若分頁在背景導致 requestAnimationFrame 停擺，仍確保轉盤會結束
+  setTimeout(finish, duration + 2000);
+}
+
+function showResult(place) {
+  const card = $('#result-card');
+  $('#result-name').textContent = place.name;
+
+  const badges = $('#result-badges');
+  badges.textContent = '';
+
+  const typeLabel = CONFIG.AMENITY_LABELS[place.amenity] || place.amenity || '店家';
+  const typeBadge = document.createElement('span');
+  typeBadge.className = 'badge type';
+  typeBadge.textContent = '🍽️ ' + typeLabel;
+  badges.appendChild(typeBadge);
+
+  if (place.cuisine) {
+    const cuisineBadge = document.createElement('span');
+    cuisineBadge.className = 'badge';
+    cuisineBadge.textContent = '料理：' + place.cuisine.replace(/;/g, '、');
+    badges.appendChild(cuisineBadge);
+  }
+
+  const distBadge = document.createElement('span');
+  distBadge.className = 'badge';
+  distBadge.textContent = '📍 ' + formatDistance(place.distance);
+  badges.appendChild(distBadge);
+
+  card.hidden = false;
+}
+
+function hideResult() {
+  $('#result-card').hidden = true;
+}
+
+/* --------------------------------------------------------------------------
+ * 位置變更
+ * ------------------------------------------------------------------------ */
+function setLocation(loc) {
+  state.location = { lat: loc.lat, lon: loc.lon, label: loc.label || '' };
+  state.winnerIndex = -1;
+  hideResult();
+  saveState();
+  renderLocationLabel();
+  refreshPlaces();
+}
+
+function renderLocationLabel() {
+  const loc = state.location;
+  if (!loc) {
+    $('#loc-label').textContent = '尚未設定位置 — 請使用目前位置或輸入地址';
+    return;
+  }
+  const coord = loc.lat.toFixed(4) + ', ' + loc.lon.toFixed(4);
+  $('#loc-label').textContent = '📍 ' + (loc.label || '自訂位置') + '（' + coord + '）';
+}
+
+/* --------------------------------------------------------------------------
+ * 事件綁定
+ * ------------------------------------------------------------------------ */
+function bindEvents() {
+  // 半徑切換：重新抓取，保留目前分類
+  $('#radius-row').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-radius]');
+    if (!btn) return;
+    const radius = parseInt(btn.dataset.radius, 10);
+    if (isNaN(radius) || radius === state.radius) return;
+    state.radius = radius;
+    state.winnerIndex = -1;
+    hideResult();
+    saveState();
+    renderChips();
+    refreshPlaces();
+  });
+
+  // 分類切換：純前端過濾，不重新抓取
+  $('#category-row').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-category]');
+    if (!btn) return;
+    const cat = btn.dataset.category;
+    if (!CONFIG.CATEGORIES[cat] || cat === state.category) return;
+    state.category = cat;
+    state.categoryTouched = true;
+    state.winnerIndex = -1;
+    hideResult();
+    saveState();
+    renderChips();
+    renderAll();
+  });
+
+  // 使用目前位置
+  $('#geo-btn').addEventListener('click', () => {
+    if (!('geolocation' in navigator)) {
+      showToast('此瀏覽器不支援定位功能');
+      return;
+    }
+    const btn = $('#geo-btn');
+    btn.disabled = true;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        btn.disabled = false;
+        setLocation({
+          lat: pos.coords.latitude,
+          lon: pos.coords.longitude,
+          label: '目前位置',
+        });
+        showToast('已改用目前位置');
+      },
+      (err) => {
+        btn.disabled = false;
+        const messages = {
+          1: '未取得定位權限，請在瀏覽器設定中允許',
+          2: '無法取得位置，請確認定位服務已開啟',
+          3: '定位請求逾時，請再試一次',
+        };
+        showToast(messages[err.code] || '定位失敗，請再試一次');
+      },
+      { enableHighAccuracy: false, timeout: 15000, maximumAge: 60000 }
+    );
+  });
+
+  // 地址查詢（Nominatim）
+  $('#addr-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = $('#addr-input');
+    const address = input.value.trim();
+    if (!address) {
+      showToast('請輸入地址');
+      return;
+    }
+    const btn = e.target.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    btn.textContent = '查詢中…';
+    try {
+      const result = await geocodeAddress(address);
+      if (!result || isNaN(result.lat) || isNaN(result.lon)) {
+        showToast('找不到這個地址，換個寫法試試');
+        return;
+      }
+      setLocation({ lat: result.lat, lon: result.lon, label: address });
+      showToast('已移至：' + address);
+      input.value = '';
+    } catch (err) {
+      showToast('地址查詢失敗，請再試一次');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔍 查詢';
+    }
+  });
+
+  // 轉盤
+  $('#spin-btn').addEventListener('click', spinWheel);
+  $('#respin-btn').addEventListener('click', spinWheel);
+
+  // 深色模式切換
+  $('#theme-btn').addEventListener('click', () => {
+    state.theme = isDarkTheme() ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', state.theme);
+    updateThemeButton();
+    saveState();
+    renderWheel();
+  });
+
+  // 視窗大小變更時重繪轉盤
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(renderWheel, 150);
+  });
+}
+
+function renderChips() {
+  document.querySelectorAll('#radius-row button').forEach((btn) => {
+    const active = parseInt(btn.dataset.radius, 10) === state.radius;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  document.querySelectorAll('#category-row button').forEach((btn) => {
+    const active = btn.dataset.category === state.category;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+}
+
+function isDarkTheme() {
+  const attr = document.documentElement.getAttribute('data-theme');
+  if (attr) return attr === 'dark';
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+}
+
+function updateThemeButton() {
+  const dark = isDarkTheme();
+  const btn = $('#theme-btn');
+  btn.textContent = dark ? '☀️ 淺色' : '🌙 深色';
+  btn.setAttribute('aria-pressed', String(dark));
+}
+
+/* --------------------------------------------------------------------------
+ * 初始化
+ * ------------------------------------------------------------------------ */
+function init() {
+  const saved = loadState();
+
+  if (saved) {
+    if (saved.location && typeof saved.location.lat === 'number' && typeof saved.location.lon === 'number') {
+      state.location = {
+        lat: saved.location.lat,
+        lon: saved.location.lon,
+        label: saved.location.label || '',
+      };
+    }
+    if (CONFIG.RADII.indexOf(saved.radius) !== -1) state.radius = saved.radius;
+    if (CONFIG.CATEGORIES[saved.category]) state.category = saved.category;
+    state.categoryTouched = Boolean(saved.categoryTouched);
+    if (saved.theme === 'light' || saved.theme === 'dark') {
+      state.theme = saved.theme;
+      document.documentElement.setAttribute('data-theme', saved.theme);
+    }
+    // 只有在已設定位置時才沿用快取清單
+    if (state.location && Array.isArray(saved.places) && saved.places.length > 0) {
+      // 先顯示快取結果，再於背景靜默更新
+      state.places = saved.places;
+      state.fetchedAt = saved.fetchedAt || 0;
+      state.fromCache = true;
+    }
+  }
+
+  // 未手動選過分類時，依當地時間套用智慧預設（手動選擇永遠優先）
+  if (!state.categoryTouched) {
+    state.category = smartDefaultCategory();
+  }
+
+  renderLocationLabel();
+  renderChips();
+  updateThemeButton();
+  bindEvents();
+  renderAll();
+
+  // 隱私：尚未設定位置時完全不抓取資料，只顯示「設定位置」提示；
+  // 已設定位置（localStorage 有儲存）時才抓取最新資料。
+  if (state.location) {
+    refreshPlaces();
+  }
+}
+
+document.addEventListener('DOMContentLoaded', init);
