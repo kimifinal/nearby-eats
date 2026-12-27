@@ -21,6 +21,10 @@ const CONFIG = {
 
   NOMINATIM_URL: 'https://nominatim.openstreetmap.org/search',
 
+  // Google Maps 導航連結模板：{LAT}/{LON} 替換。外部服務——僅在使用者
+  // 主動點擊時開啟，app 本身不對 Google 發送任何請求（#4）。
+  GMAPS_NAV_URL: 'https://www.google.com/maps/dir/?api=1&destination={LAT},{LON}',
+
   STORAGE_KEY: 'nearby-eats.v1',
   STORAGE_VERSION: 1,
 
@@ -64,6 +68,11 @@ const WHEEL_PALETTE = [
 
 /* Canvas 用字型（含中文堆疊） */
 const CANVAS_FONT = '-apple-system, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif';
+
+/* 導航圖示：紙飛機（內嵌 SVG，currentColor 跟隨主題色；#4） */
+const NAV_ICON_SVG =
+  '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
+  '<polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
 
 /* --------------------------------------------------------------------------
  * 狀態
@@ -109,6 +118,13 @@ function formatTime(ts) {
   const d = new Date(ts);
   const pad = (n) => String(n).padStart(2, '0');
   return pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+/** Google Maps 導航連結（#4）：純 URL、免 API key；僅使用者點擊時開啟 */
+function googleMapsNavUrl(place) {
+  return CONFIG.GMAPS_NAV_URL
+    .replace('{LAT}', place.lat.toFixed(6))
+    .replace('{LON}', place.lon.toFixed(6));
 }
 
 function sleep(ms) {
@@ -365,8 +381,18 @@ function renderList() {
     const label = CONFIG.AMENITY_LABELS[p.amenity] || p.amenity || '店家';
     meta.textContent = label + '・' + formatDistance(p.distance);
 
+    const nav = document.createElement('a');
+    nav.className = 'place-nav';
+    nav.href = googleMapsNavUrl(p);
+    nav.target = '_blank';
+    nav.rel = 'noopener noreferrer';
+    nav.title = '在 Google 地圖導航';
+    nav.setAttribute('aria-label', '導航至 ' + p.name);
+    nav.innerHTML = NAV_ICON_SVG;
+
     li.appendChild(name);
     li.appendChild(meta);
+    li.appendChild(nav);
     ul.appendChild(li);
   });
 }
@@ -638,6 +664,11 @@ function showResult(place) {
   distBadge.className = 'badge';
   distBadge.textContent = '📍 ' + formatDistance(place.distance);
   badges.appendChild(distBadge);
+
+  // 導航連結（#4）：HTML 內的靜態元素，此處只更新目標與無障礙標籤
+  const navLink = $('#result-nav');
+  navLink.href = googleMapsNavUrl(place);
+  navLink.setAttribute('aria-label', '在 Google 地圖導航至 ' + place.name);
 
   card.hidden = false;
 }
