@@ -253,7 +253,8 @@ h1 {
 /* ---------- 版面 ---------- */
 .layout {
   display: grid;
-  grid-template-columns: 1fr;
+  /* minmax(0, 1fr)：防止子內容（如輪盤）的 min-content 撐破欄位（#1） */
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
@@ -272,7 +273,8 @@ h1 {
 
 .wheel-wrap {
   position: relative;
-  width: min(88vw, 420px);
+  /* 用面板內容寬而非 vw，避免行動版撐開卡片邊界（#1）；桌面仍封頂 420px */
+  width: min(100%, 420px);
   aspect-ratio: 1 / 1;
   margin: 4px auto 0;
 }
