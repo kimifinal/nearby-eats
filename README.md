@@ -47,4 +47,4 @@
 - Overpass API 尖峰時刻容易逾時，程式已內建：55 秒 AbortController 逾時、最多 3 次嘗試（主要/備援端點輪替）、每次間隔約 4 秒，全失敗時顯示友好錯誤與「重試」按鈕。
 - 智慧預設分類（依時段選正餐/咖啡甜點）為獨立函式 `smartDefaultCategory()`，可安全移除；使用者手動選過分類後永遠以手動選擇為準。
 - 導航按鈕連至 Google Maps（外部服務）：僅在使用者主動點擊時開啟，app 本身不對 Google 發送任何請求；連結為純座標 URL，不需 API key。
-- 營業時間過濾依賴 OSM `opening_hours` 標籤，許多店家沒有這份資料——這類店家會保留並標「營業時間未知」，不會被隱藏。評估採裝置本地時區；查詢異地地址時可能有時區差（已知限制）。解析器單元測試見 `tests/opening-hours.test.js`（`node --test tests/`）。
+- 營業時間過濾依賴 OSM `opening_hours` 標籤，許多店家沒有這份資料——這類店家會保留並標「營業時間未知」，不會被隱藏。評估採裝置本地時區；查詢異地地址時可能有時區差（已知限制）。解析器單元測試見 `tests/opening-hours.test.js`（`node --test tests/*.test.js`）。

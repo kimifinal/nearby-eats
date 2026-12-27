@@ -130,9 +130,9 @@ function googleMapsNavUrl(place) {
 /* --------------------------------------------------------------------------
  * opening_hours 解析（#3）：評估店家此刻是否營業。
  * 支援常見 OSM 語法：24/7、星期列舉／範圍（Mo-Fr、Sa,Su、含跨週 Sa-Mo）、
- * 多時段逗號分隔、跨午夜（Sa 22:00-02:00）、off、# 註解、+ 續行；
- * 未列出的星期視為公休。不支援的語法（sunrise/sunset、PH、SH、時段除法等）
- * 或資料畸形時一律回傳 'unknown'（保守：保留店家、不猜測）。
+ * 多規則分號分隔（;）、多時段逗號分隔、跨午夜（Sa 22:00-02:00）、off、
+ * # 註解、+ 續行；未列出的星期視為公休。不支援的語法（sunrise/sunset、
+ * PH、SH、時段除法等）或資料畸形時一律回傳 'unknown'（保守：保留店家、不猜測）。
  * 回傳 'open' | 'closed' | 'unknown'。
  * ------------------------------------------------------------------------ */
 function evaluateOpeningHours(spec, now) {
@@ -151,28 +151,31 @@ function evaluateOpeningHours(spec, now) {
     return h * 60 + mi;
   };
 
-  // 依行切成日組：去除 # 註解、接續 + 續行
+  // 切成規則：去除 # 註解、接續 + 續行，再依 OSM 標準的 ; 分隔多條規則
+  // （OSM opening_hours 以 ; 分隔規則，如 "Mo-Fr 09:00-17:00; Sa,Su off"；
+  //   若未拆分，; 後的規則會被吞掉→誤判 closed，或污染時間解析→unknown）
   const groups = [];
+  const pushRules = (text) => {
+    for (const part of text.split(';')) {
+      const t = part.trim();
+      if (t) groups.push(t);
+    }
+  };
   let buf = '';
   for (const rawLine of s.split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, '');
     const continued = /\+$/.test(line.trim());
     buf += line.replace(/\+\s*$/, '');
     if (!continued) {
-      groups.push(buf.trim());
+      pushRules(buf);
       buf = '';
     }
   }
-  if (buf.trim()) groups.push(buf.trim());
+  pushRules(buf);
 
-  const nowDay = now.getDay();
-  const nowMin = now.getHours() * 60 + now.getMinutes();
-  const yday = (nowDay + 6) % 7;
-  let known = false; // 至少成功解析一個日組（未列出的星期視為公休）
-  let open = false;
-
+  /* 第一階段：解析所有規則成結構化資料。任何畸形／不支援語法 → 整份 unknown。 */
+  const rules = [];
   for (const g of groups) {
-    if (!g) continue;
     const tokens = g.split(/\s+/);
     const dayTok = tokens[0];
     const state = tokens.slice(1).join(' ');
@@ -206,27 +209,66 @@ function evaluateOpeningHours(spec, now) {
       }
     }
     if (!ok || days.length === 0) return 'unknown'; // 星期畸形 → 整份 spec 不可信
-    known = true;
 
-    const today = days.indexOf(nowDay) !== -1;
-    const yesterday = days.indexOf(yday) !== -1;
-    if (!today && !yesterday) continue;
-
-    // 沒給時間或 off → 當天公休
-    if (state === '' || /^off$/i.test(state)) continue;
-
-    // 時段：HH:MM-HH:MM（或 HH），逗號分隔多時段
+    // off／closed → 該星期公休；完全沒給時間或修飾詞（如 "Mo-Fr"）屬退化資料，
+    // 語義不明（規範預設為 open，但也可能是標籤截斷）→ 保守回 unknown，不猜測
+    if (state === '') return 'unknown';
+    const off = /^off$/i.test(state) || /^closed$/i.test(state);
     const ranges = [];
-    for (const r of state.split(',')) {
-      const seg = r.trim().split('-');
-      if (seg.length !== 2) return 'unknown';
-      const a = parseTime(seg[0]);
-      const b = parseTime(seg[1]);
-      if (a === null || b === null) return 'unknown';
-      ranges.push([a, b]);
+    if (!off) {
+      // 時段：HH:MM-HH:MM（或 HH），逗號分隔多時段
+      for (const r of state.split(',')) {
+        const seg = r.trim().split('-');
+        if (seg.length !== 2) return 'unknown';
+        const a = parseTime(seg[0]);
+        const b = parseTime(seg[1]);
+        if (a === null || b === null) return 'unknown';
+        ranges.push([a, b]);
+      }
     }
+    rules.push({ days: new Set(days), ranges, off });
+  }
 
-    for (const [a, b] of ranges) {
+  /* 第二階段：規則重疊檢查（保守防呆）。
+   * OSM 規範中 ; 為「覆蓋」分隔符——後面的正常規則會覆蓋前面規則在相同星期的時段，
+   * off／closed 修飾詞則會「切除」相符的時段（見 OSM Key:opening_hours/specification）。
+   * 本解析器採「聯集」語義：若兩條規則的涵蓋星期有交集（含跨午夜延伸到隔日），
+   * 聯集結果可能與規範的覆蓋／切除語義不符（例如 "Mo-Su 09:00-17:00; Tu off"
+   * 規範上週二公休，聯集卻誤判營業）→ 整份保守回 unknown（保留店家、不猜測）。
+   * 常見的不重疊寫法（Mo-Fr X; Sa-Su Y、Mo-Fr X; Sa,Su off）不受影響。 */
+  const coveredDays = rules.map((r) => {
+    const set = new Set(r.days);
+    if (!r.off) {
+      for (const [a, b] of r.ranges) {
+        if (b < a) { // 跨午夜：時段延伸到隔日，隔日也受該規則影響
+          for (const d of r.days) set.add((d + 1) % 7);
+        }
+      }
+    }
+    return set;
+  });
+  for (let i = 0; i < rules.length; i++) {
+    for (let j = i + 1; j < rules.length; j++) {
+      for (const d of coveredDays[i]) {
+        if (coveredDays[j].has(d)) return 'unknown';
+      }
+    }
+  }
+
+  /* 第三階段：評估此刻是否營業（聯集語義；重疊已排除）。 */
+  const nowDay = now.getDay();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const yday = (nowDay + 6) % 7;
+  const known = rules.length > 0; // 至少成功解析一條規則（未列出的星期視為公休）
+  let open = false;
+
+  for (const r of rules) {
+    const today = r.days.has(nowDay);
+    const yesterday = r.days.has(yday);
+    if (!today && !yesterday) continue;
+    if (r.off) continue; // 公休
+
+    for (const [a, b] of r.ranges) {
       if (b > a) {
         // 同日時段（起含、迄 excl）
         if (today && a <= nowMin && nowMin < b) open = true;
@@ -484,8 +526,9 @@ function renderList() {
     } else if (state.error) {
       li.textContent = '尚未取得資料，請重試。';
     } else if (state.places.length > 0 && places.length === 0) {
+      // 僅當「全部」店家都打烊時才說都打烊；若還有開放店家但被分類濾掉，給另一種訊息
       const closedHidden = state.places.filter((p) => p.openStatus === 'closed').length;
-      li.textContent = closedHidden > 0
+      li.textContent = closedHidden === state.places.length
         ? '附近的店家現在都打烊了（已隱藏 ' + closedHidden + ' 家）——稍後再試，或加大搜尋範圍／切換種類。'
         : '目前沒有符合條件的店家 — 試試加大搜尋範圍或切換種類。';
     } else {
@@ -642,10 +685,14 @@ function drawWheel() {
     ctx.font = '600 15px ' + CANVAS_FONT;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    // 僅當「全部」店家都打烊時才顯示「沒有開店的店家」；若開放店家被分類濾掉，顯示中性訊息
+    const allClosed = state.places.length > 0
+      && state.places.every((p) => p.openStatus === 'closed');
     const emptyText = !state.location
       ? '尚未設定位置'
       : (state.loading ? '載入中…'
-        : (state.places.length > 0 ? '目前沒有開店的店家' : '目前沒有資料'));
+        : (allClosed ? '目前沒有開店的店家'
+          : (state.places.length > 0 ? '目前沒有符合條件的店家' : '目前沒有資料')));
     ctx.fillText(emptyText, cx, cy);
     return;
   }

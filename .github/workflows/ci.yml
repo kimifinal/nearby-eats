@@ -20,7 +20,10 @@ jobs:
         run: node --check app.js
 
       - name: opening_hours 解析器單元測試（node --test）
-        run: node --test tests/
+        # 注意：不可寫成 `node --test tests/`——Node 21~25 會把目錄參數當成
+        # glob 直接執行而 MODULE_NOT_FOUND（nodejs/node#64555，Node 26 才修復）；
+        # 由 shell 展開 tests/*.test.js 在所有版本都正常
+        run: node --test tests/*.test.js
 
       - name: 檢查 index.html 引用的靜態資源存在
         run: |
