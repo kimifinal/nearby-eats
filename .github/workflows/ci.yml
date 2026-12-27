@@ -19,6 +19,9 @@ jobs:
       - name: JS 語法檢查（node --check）
         run: node --check app.js
 
+      - name: opening_hours 解析器單元測試（node --test）
+        run: node --test tests/
+
       - name: 檢查 index.html 引用的靜態資源存在
         run: |
           set -eu
