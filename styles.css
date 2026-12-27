@@ -395,6 +395,24 @@ h1 {
 }
 .badge.type { border-color: var(--primary); color: var(--primary); font-weight: 700; }
 
+/* 結果卡導航按鈕（#4） */
+.result-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 9px 22px;
+  border: 1px solid var(--primary);
+  border-radius: 999px;
+  color: var(--primary);
+  font-size: 0.95rem;
+  font-weight: 700;
+  text-decoration: none;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.result-nav:hover { background: var(--primary); color: #fff; }
+.result-nav svg { flex: none; }
+
 /* ---------- 狀態列 / 載入 ---------- */
 .status {
   margin-top: 14px;
@@ -477,6 +495,24 @@ h1 {
 }
 
 .place-name { flex: 1; overflow-wrap: anywhere; }
+
+/* 導航按鈕（紙飛機，#4） */
+.place-nav {
+  flex: none;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--primary);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.place-nav:hover { border-color: var(--primary); background: var(--primary-soft); }
+.place-nav svg { display: block; }
 
 .place-meta {
   color: var(--text-soft);
