@@ -394,6 +394,7 @@ h1 {
   color: var(--text);
 }
 .badge.type { border-color: var(--primary); color: var(--primary); font-weight: 700; }
+.badge.status-open { border-color: var(--success); color: var(--success); font-weight: 700; }
 
 /* 結果卡導航按鈕（#4） */
 .result-nav {
@@ -494,7 +495,8 @@ h1 {
   font-weight: 700;
 }
 
-.place-name { flex: 1; overflow-wrap: anywhere; }
+/* basis auto：短店名優先保留；狹窄螢幕時 meta 先讓位（見 .place-meta） */
+.place-name { flex: 1 1 auto; overflow-wrap: anywhere; }
 
 /* 導航按鈕（紙飛機，#4） */
 .place-nav {
@@ -514,10 +516,22 @@ h1 {
 .place-nav:hover { border-color: var(--primary); background: var(--primary-soft); }
 .place-nav svg { display: block; }
 
+/* 營業狀態指示（#3）：🟢＝營業中；❓＝營業時間未知 */
+.place-status {
+  flex: none;
+  align-self: center;
+  font-size: 0.8rem;
+  line-height: 1;
+}
+
 .place-meta {
   color: var(--text-soft);
   font-size: 0.8rem;
   white-space: nowrap;
+  /* 狹窄螢幕（≤360px）優先截斷這裡，保住店名與狀態指示 */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .place-item.winner .place-meta { color: var(--text); }

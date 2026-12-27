@@ -127,6 +127,165 @@ function googleMapsNavUrl(place) {
     .replace('{LON}', place.lon.toFixed(6));
 }
 
+/* --------------------------------------------------------------------------
+ * opening_hours 解析（#3）：評估店家此刻是否營業。
+ * 支援常見 OSM 語法：24/7、星期列舉／範圍（Mo-Fr、Sa,Su、含跨週 Sa-Mo）、
+ * 多規則分號分隔（;）、多時段逗號分隔、跨午夜（Sa 22:00-02:00）、off、
+ * # 註解、+ 續行；未列出的星期視為公休。不支援的語法（sunrise/sunset、
+ * PH、SH、時段除法等）或資料畸形時一律回傳 'unknown'（保守：保留店家、不猜測）。
+ * 回傳 'open' | 'closed' | 'unknown'。
+ * ------------------------------------------------------------------------ */
+function evaluateOpeningHours(spec, now) {
+  if (!spec || typeof spec !== 'string') return 'unknown';
+  const s = spec.trim();
+  if (!s) return 'unknown';
+  if (s.replace(/\s+/g, '') === '24/7') return 'open';
+
+  const DAY = { Mo: 1, Tu: 2, We: 3, Th: 4, Fr: 5, Sa: 6, Su: 0 };
+  const parseTime = (t) => {
+    const m = /^(\d{1,2})(?::([0-5]\d))?$/.exec(t);
+    if (!m) return null;
+    const h = Number(m[1]);
+    const mi = m[2] ? Number(m[2]) : 0;
+    if (h > 24 || (h === 24 && mi > 0)) return null;
+    return h * 60 + mi;
+  };
+
+  // 切成規則：去除 # 註解、接續 + 續行，再依 OSM 標準的 ; 分隔多條規則
+  // （OSM opening_hours 以 ; 分隔規則，如 "Mo-Fr 09:00-17:00; Sa,Su off"；
+  //   若未拆分，; 後的規則會被吞掉→誤判 closed，或污染時間解析→unknown）
+  const groups = [];
+  const pushRules = (text) => {
+    for (const part of text.split(';')) {
+      const t = part.trim();
+      if (t) groups.push(t);
+    }
+  };
+  let buf = '';
+  for (const rawLine of s.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '');
+    const continued = /\+$/.test(line.trim());
+    buf += line.replace(/\+\s*$/, '');
+    if (!continued) {
+      pushRules(buf);
+      buf = '';
+    }
+  }
+  pushRules(buf);
+
+  /* 第一階段：解析所有規則成結構化資料。任何畸形／不支援語法 → 整份 unknown。 */
+  const rules = [];
+  for (const g of groups) {
+    const tokens = g.split(/\s+/);
+    const dayTok = tokens[0];
+    const state = tokens.slice(1).join(' ');
+
+    // 不支援的語法 → 整體視為 unknown（保守）
+    if (/sunrise|sunset|dawn|dusk|\bSH\b|\bPH\b|@|\/\d/.test(state)) {
+      return 'unknown';
+    }
+
+    // 解析星期列舉：逗號分隔、- 範圍（支援跨週，如 Sa-Mo）
+    const days = [];
+    let ok = true;
+    for (const chunk of dayTok.split(',')) {
+      const seg = chunk.split('-');
+      if (seg.length === 1) {
+        if (DAY[seg[0]] === undefined) { ok = false; break; }
+        days.push(DAY[seg[0]]);
+      } else if (seg.length === 2) {
+        const a = DAY[seg[0]];
+        const b = DAY[seg[1]];
+        if (a === undefined || b === undefined) { ok = false; break; }
+        let d = a;
+        for (let i = 0; i < 7; i++) {
+          days.push(d);
+          if (d === b) break;
+          d = (d + 1) % 7;
+        }
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok || days.length === 0) return 'unknown'; // 星期畸形 → 整份 spec 不可信
+
+    // off／closed → 該星期公休；完全沒給時間或修飾詞（如 "Mo-Fr"）屬退化資料，
+    // 語義不明（規範預設為 open，但也可能是標籤截斷）→ 保守回 unknown，不猜測
+    if (state === '') return 'unknown';
+    const off = /^off$/i.test(state) || /^closed$/i.test(state);
+    const ranges = [];
+    if (!off) {
+      // 時段：HH:MM-HH:MM（或 HH），逗號分隔多時段
+      for (const r of state.split(',')) {
+        const seg = r.trim().split('-');
+        if (seg.length !== 2) return 'unknown';
+        const a = parseTime(seg[0]);
+        const b = parseTime(seg[1]);
+        if (a === null || b === null) return 'unknown';
+        ranges.push([a, b]);
+      }
+    }
+    rules.push({ days: new Set(days), ranges, off });
+  }
+
+  /* 第二階段：規則重疊檢查（保守防呆）。
+   * OSM 規範中 ; 為「覆蓋」分隔符——後面的正常規則會覆蓋前面規則在相同星期的時段，
+   * off／closed 修飾詞則會「切除」相符的時段（見 OSM Key:opening_hours/specification）。
+   * 本解析器採「聯集」語義：若兩條規則的涵蓋星期有交集（含跨午夜延伸到隔日），
+   * 聯集結果可能與規範的覆蓋／切除語義不符（例如 "Mo-Su 09:00-17:00; Tu off"
+   * 規範上週二公休，聯集卻誤判營業）→ 整份保守回 unknown（保留店家、不猜測）。
+   * 常見的不重疊寫法（Mo-Fr X; Sa-Su Y、Mo-Fr X; Sa,Su off）不受影響。 */
+  const coveredDays = rules.map((r) => {
+    const set = new Set(r.days);
+    if (!r.off) {
+      for (const [a, b] of r.ranges) {
+        if (b < a) { // 跨午夜：時段延伸到隔日，隔日也受該規則影響
+          for (const d of r.days) set.add((d + 1) % 7);
+        }
+      }
+    }
+    return set;
+  });
+  for (let i = 0; i < rules.length; i++) {
+    for (let j = i + 1; j < rules.length; j++) {
+      for (const d of coveredDays[i]) {
+        if (coveredDays[j].has(d)) return 'unknown';
+      }
+    }
+  }
+
+  /* 第三階段：評估此刻是否營業（聯集語義；重疊已排除）。 */
+  const nowDay = now.getDay();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const yday = (nowDay + 6) % 7;
+  const known = rules.length > 0; // 至少成功解析一條規則（未列出的星期視為公休）
+  let open = false;
+
+  for (const r of rules) {
+    const today = r.days.has(nowDay);
+    const yesterday = r.days.has(yday);
+    if (!today && !yesterday) continue;
+    if (r.off) continue; // 公休
+
+    for (const [a, b] of r.ranges) {
+      if (b > a) {
+        // 同日時段（起含、迄 excl）
+        if (today && a <= nowMin && nowMin < b) open = true;
+      } else if (b < a) {
+        // 跨午夜：前半段屬今天晚間、後半段屬明天凌晨（由昨日延續）
+        if (today && nowMin >= a) open = true;
+        if (yesterday && nowMin < b) open = true;
+      }
+      // b === a：畸形資料，忽略
+    }
+  }
+
+  if (open) return 'open';
+  if (known) return 'closed';
+  return 'unknown';
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -259,11 +418,14 @@ function parsePlaces(json, origin) {
       continue; // 無座標可用，略過
     }
 
+    const openingHours = tags['opening_hours'] || '';
     places.push({
       id: el.type + '/' + el.id,
       name: String(tags.name),
       amenity: tags.amenity || '',
       cuisine: tags.cuisine || '',
+      openingHours,
+      openStatus: evaluateOpeningHours(openingHours, new Date()),
       lat,
       lon,
       distance: haversineMeters(origin.lat, origin.lon, lat, lon),
@@ -328,9 +490,11 @@ async function refreshPlaces() {
  * 過濾與渲染
  * ------------------------------------------------------------------------ */
 function filteredPlaces() {
+  // #3：隱藏確定公休的店家；營業時間未知的保留（清單會標記）
+  let list = state.places.filter((p) => p.openStatus !== 'closed');
   const cat = CONFIG.CATEGORIES[state.category] || CONFIG.CATEGORIES.all;
-  if (!cat.amenities) return state.places;
-  return state.places.filter((p) => cat.amenities.indexOf(p.amenity) !== -1);
+  if (cat.amenities) list = list.filter((p) => cat.amenities.indexOf(p.amenity) !== -1);
+  return list;
 }
 
 function renderAll() {
@@ -359,10 +523,16 @@ function renderList() {
     li.className = 'list-empty';
     if (!state.location) {
       li.textContent = '尚未設定位置 — 請使用目前位置或輸入地址';
+    } else if (state.error) {
+      li.textContent = '尚未取得資料，請重試。';
+    } else if (state.places.length > 0 && places.length === 0) {
+      // 僅當「全部」店家都打烊時才說都打烊；若還有開放店家但被分類濾掉，給另一種訊息
+      const closedHidden = state.places.filter((p) => p.openStatus === 'closed').length;
+      li.textContent = closedHidden === state.places.length
+        ? '附近的店家現在都打烊了（已隱藏 ' + closedHidden + ' 家）——稍後再試，或加大搜尋範圍／切換種類。'
+        : '目前沒有符合條件的店家 — 試試加大搜尋範圍或切換種類。';
     } else {
-      li.textContent = state.error
-        ? '尚未取得資料，請重試。'
-        : '這個條件附近沒有找到店家，試試加大搜尋範圍或切換種類。';
+      li.textContent = '這個條件附近沒有找到店家，試試加大搜尋範圍或切換種類。';
     }
     ul.appendChild(li);
     return;
@@ -371,6 +541,21 @@ function renderList() {
   places.forEach((p, i) => {
     const li = document.createElement('li');
     li.className = 'place-item' + (i === state.winnerIndex ? ' winner' : '');
+
+    // 營業狀態指示（#3）：🟢＝營業中；❓＝營業時間未知（無資料、保留顯示）
+    const status = document.createElement('span');
+    const isOpen = p.openStatus === 'open';
+    status.className = 'place-status';
+    status.setAttribute('role', 'img');
+    if (isOpen) {
+      status.setAttribute('aria-label', '營業中');
+      status.title = '營業中';
+      status.textContent = '🟢';
+    } else {
+      status.setAttribute('aria-label', '營業時間未知');
+      status.title = '營業時間未知（這家店沒有營業時間資料，先保留顯示）';
+      status.textContent = '❓';
+    }
 
     const name = document.createElement('span');
     name.className = 'place-name';
@@ -390,6 +575,7 @@ function renderList() {
     nav.setAttribute('aria-label', '導航至 ' + p.name);
     nav.innerHTML = NAV_ICON_SVG;
 
+    li.appendChild(status);
     li.appendChild(name);
     li.appendChild(meta);
     li.appendChild(nav);
@@ -433,10 +619,12 @@ function renderStatus() {
   }
 
   const places = filteredPlaces();
+  const closedHidden = state.places.filter((p) => p.openStatus === 'closed').length;
   const text = document.createElement('span');
   const prefix = state.fromCache ? '（快取資料，更新中…）找到 ' : '找到 ';
   text.textContent = prefix + places.length + ' 家' +
     (state.category === 'all' ? '' : '（' + CONFIG.CATEGORIES[state.category].label + '）') +
+    (closedHidden > 0 ? '・已隱藏 ' + closedHidden + ' 家打烊中' : '') +
     (state.fetchedAt ? '・更新於 ' + formatTime(state.fetchedAt) : '');
   el.appendChild(text);
 }
@@ -497,9 +685,14 @@ function drawWheel() {
     ctx.font = '600 15px ' + CANVAS_FONT;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    // 僅當「全部」店家都打烊時才顯示「沒有開店的店家」；若開放店家被分類濾掉，顯示中性訊息
+    const allClosed = state.places.length > 0
+      && state.places.every((p) => p.openStatus === 'closed');
     const emptyText = !state.location
       ? '尚未設定位置'
-      : (state.loading ? '載入中…' : '目前沒有資料');
+      : (state.loading ? '載入中…'
+        : (allClosed ? '目前沒有開店的店家'
+          : (state.places.length > 0 ? '目前沒有符合條件的店家' : '目前沒有資料')));
     ctx.fillText(emptyText, cx, cy);
     return;
   }
@@ -646,6 +839,13 @@ function showResult(place) {
 
   const badges = $('#result-badges');
   badges.textContent = '';
+
+  // 營業狀態徽章（#3）
+  const statusBadge = document.createElement('span');
+  const isOpen = place.openStatus === 'open';
+  statusBadge.className = 'badge' + (isOpen ? ' status-open' : '');
+  statusBadge.textContent = isOpen ? '🟢 營業中' : '⚪ 營業時間未知';
+  badges.appendChild(statusBadge);
 
   const typeLabel = CONFIG.AMENITY_LABELS[place.amenity] || place.amenity || '店家';
   const typeBadge = document.createElement('span');
@@ -862,10 +1062,22 @@ function init() {
     }
     // 只有在已設定位置時才沿用快取清單
     if (state.location && Array.isArray(saved.places) && saved.places.length > 0) {
-      // 先顯示快取結果，再於背景靜默更新
-      state.places = saved.places;
-      state.fetchedAt = saved.fetchedAt || 0;
-      state.fromCache = true;
+      // #7-3：驗證快取座標為有限數字；並依「現在」重算營業狀態
+      // （快取可能過期——例如儲存時是公休、現在已開店）
+      const now = new Date();
+      const valid = saved.places
+        .filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon))
+        .map((p) => {
+          p.openingHours = typeof p.openingHours === 'string' ? p.openingHours : '';
+          p.openStatus = evaluateOpeningHours(p.openingHours, now);
+          return p;
+        });
+      if (valid.length > 0) {
+        // 先顯示快取結果，再於背景靜默更新
+        state.places = valid;
+        state.fetchedAt = saved.fetchedAt || 0;
+        state.fromCache = true;
+      }
     }
   }
 
