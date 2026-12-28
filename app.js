@@ -497,11 +497,185 @@ function filteredPlaces() {
   return list;
 }
 
+/* --------------------------------------------------------------------------
+ * 地圖示意區塊（#5）
+ *
+ * 隱私立場：Leaflet 本機 vendored（lib/leaflet/，BSD-2）；OSM tiles 只在使用者
+ * 手動展開地圖時才載入——收合態預設、每次載入不記憶展開狀態，不主動打任何
+ * 地圖網路請求。marker／範圍圈／使用者位置點全部用 CSS class＋var(--*) token
+ * 上色（不讀計算後樣式），深色模式自動跟隨；tiles 維持淺色。
+ * ------------------------------------------------------------------------ */
+
+// L.Map 實例存模組級變數——不得進 state（saveState 會序列化、L.Map 有循環引用）
+let map = null;
+let mapRangeCircle = null;   // 搜尋範圍圈
+let mapUserDot = null;       // 使用者位置點
+let mapMarkers = [];         // 店家 marker（與 filteredPlaces() 同索引）
+let mapPendingFit = false;   // 下次展開時 fitBounds 到範圍圈
+let mapLastCenter = null;    // 視圖目前追蹤的位置（"lat,lon"）；位置變更時重新 fitBounds
+
+/** 半徑的中文標籤（與半徑 chip 文字一致） */
+function formatRadiusLabel(meters) {
+  return meters < 1000 ? meters + ' 公尺' : (meters / 1000) + ' 公里';
+}
+
+/** popup 內容：用 DOM 節點建立（店名來自 OSM，防注入），不用 HTML 字串拼接 */
+function buildMapPopup(place) {
+  const wrap = document.createElement('div');
+  wrap.className = 'map-popup';
+
+  const name = document.createElement('p');
+  name.className = 'map-popup-name';
+  name.textContent = place.name;
+  wrap.appendChild(name);
+
+  const status = document.createElement('p');
+  status.className = 'map-popup-status';
+  status.textContent = place.openStatus === 'open' ? '🟢 營業中' : '❓ 營業時間未知';
+  wrap.appendChild(status);
+
+  const dist = document.createElement('p');
+  dist.className = 'map-popup-dist';
+  dist.textContent = '📍 ' + formatDistance(place.distance);
+  wrap.appendChild(dist);
+
+  const nav = document.createElement('a');
+  nav.className = 'map-popup-nav';
+  nav.href = googleMapsNavUrl(place);
+  nav.target = '_blank';
+  nav.rel = 'noopener noreferrer';
+  nav.innerHTML = NAV_ICON_SVG + '<span>導航前往</span>';
+  wrap.appendChild(nav);
+
+  return wrap;
+}
+
+/** 建立地圖實例＋tile 層（只在使用者首次展開時呼叫一次） */
+function initMap() {
+  if (map || typeof L === 'undefined') return;
+  map = L.map($('#map-area'), { zoomControl: true, scrollWheelZoom: false });
+  // 先給初始視圖讓地圖進入 loaded 狀態——否則範圍圈的 getBounds() 無法投影，
+  // 後續 fitBounds 會拋錯（層已加入但地圖未完成初始化）
+  if (state.location) map.setView([state.location.lat, state.location.lon], 13);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '© OpenStreetMap contributors',
+  }).addTo(map);
+  updateMapLayers();
+}
+
+/** 更新地圖圖層：範圍圈、使用者位置點、店家 marker（來源＝filteredPlaces()） */
+function updateMapLayers() {
+  if (!map || !state.location) return;
+  const loc = state.location;
+
+  // 位置變更（例如使用者重新查詢地址）：視圖沒跟著新位置會看到舊區域——
+  // 偵測到中心改變就標記 fitBounds，讓範圍圈與 marker 回到視圖內
+  const centerKey = loc.lat + ',' + loc.lon;
+  if (mapLastCenter !== null && mapLastCenter !== centerKey) mapPendingFit = true;
+  mapLastCenter = centerKey;
+
+  if (!mapRangeCircle) {
+    mapRangeCircle = L.circle([loc.lat, loc.lon], {
+      radius: state.radius,
+      className: 'map-range-circle',
+      dashArray: '7 5',
+    }).addTo(map);
+    mapUserDot = L.circleMarker([loc.lat, loc.lon], {
+      radius: 7,
+      className: 'map-user-dot',
+    }).addTo(map);
+  } else {
+    mapRangeCircle.setLatLng([loc.lat, loc.lon]).setRadius(state.radius);
+    mapUserDot.setLatLng([loc.lat, loc.lon]);
+  }
+
+  // 重建前先關掉舊 popup——否則被濾掉的店家會留下幽靈 popup
+  map.closePopup();
+  // marker 層先 clear 再重建；編號＝索引+1；winner 加金色光環
+  mapMarkers.forEach((m) => map.removeLayer(m));
+  mapMarkers = [];
+  filteredPlaces().forEach((p, i) => {
+    const isWinner = i === state.winnerIndex;
+    const size = isWinner ? 30 : 24;
+    const icon = L.divIcon({
+      className: '',
+      html: '<span class="map-marker' + (isWinner ? ' winner' : '') + '">' + (i + 1) + '</span>',
+      iconSize: [size, size],
+      iconAnchor: [size / 2, size / 2],
+      popupAnchor: [0, -size / 2 - 2],
+    });
+    const marker = L.marker([p.lat, p.lon], { icon, title: p.name, alt: p.name })
+      .addTo(map)
+      .bindPopup(buildMapPopup(p));
+    mapMarkers.push(marker);
+  });
+
+  if (mapPendingFit) {
+    mapPendingFit = false;
+    map.fitBounds(mapRangeCircle.getBounds(), { padding: [24, 24] });
+  }
+}
+
+/** 收合／展開地圖：首次展開才 initMap()（lazy-load tiles）；其後展開只 invalidateSize */
+function toggleMap() {
+  const btn = $('#map-toggle');
+  const willExpand = btn.getAttribute('aria-expanded') !== 'true';
+  btn.setAttribute('aria-expanded', String(willExpand));
+  btn.textContent = willExpand ? '▲ 收合地圖' : '🗺️ 顯示地圖';
+  $('#map-area').hidden = !willExpand;
+  $('#map-foot').hidden = !willExpand;
+  if (willExpand) {
+    if (!map) {
+      mapPendingFit = true;
+      initMap();
+    } else {
+      map.invalidateSize();
+    }
+  }
+  renderMap();
+}
+
+/** 清單列點擊 → 定位到地圖：未展開先展開，再 panTo＋開 popup */
+function focusPlaceOnMap(place) {
+  if (!state.location || !place) return;
+  const btn = $('#map-toggle');
+  if (btn.getAttribute('aria-expanded') !== 'true') toggleMap();
+  if (!map) return;
+  const idx = filteredPlaces().indexOf(place);
+  const marker = mapMarkers[idx];
+  if (marker) {
+    map.panTo(marker.getLatLng());
+    marker.openPopup();
+  }
+}
+
+/** renderAll() 末尾呼叫：控制 map-block 可見性、hint 文字、地圖圖層更新 */
+function renderMap() {
+  const block = $('#map-block');
+  if (!block) return;
+  if (!state.location) {
+    // 未設定位置：整塊隱藏（privacy：不顯示地圖入口、不載任何 tiles）
+    block.hidden = true;
+    return;
+  }
+  block.hidden = false;
+  const visible = !$('#map-area').hidden;
+  const n = filteredPlaces().length;
+  const label = formatRadiusLabel(state.radius);
+  $('#map-hint').textContent = visible
+    ? n + ' 家・範圍 ' + label
+    : '看 ' + label + ' 內 ' + n + ' 家店的分佈';
+  if (!map || !visible) return;
+  updateMapLayers();
+}
+
 function renderAll() {
   renderList();
   renderWheel();
   renderStatus();
   updateSpinButtons();
+  renderMap();
 }
 
 function renderList() {
@@ -579,6 +753,11 @@ function renderList() {
     li.appendChild(name);
     li.appendChild(meta);
     li.appendChild(nav);
+    // 點擊清單列 → 定位到地圖（#5）；點列內導航按鈕不觸發
+    li.addEventListener('click', (e) => {
+      if (e.target.closest('.place-nav')) return;
+      focusPlaceOnMap(p);
+    });
     ul.appendChild(li);
   });
 }
@@ -810,6 +989,7 @@ function spinWheel() {
     state.winnerIndex = target;
     drawWheel();
     renderList();
+    renderMap();
     showResult(places[target]);
     updateSpinButtons();
   }
@@ -995,6 +1175,9 @@ function bindEvents() {
   // 轉盤
   $('#spin-btn').addEventListener('click', spinWheel);
   $('#respin-btn').addEventListener('click', spinWheel);
+
+  // 地圖收合／展開（#5）：lazy-load——首次展開才建立地圖實例與載入 tiles
+  $('#map-toggle').addEventListener('click', toggleMap);
 
   // 深色模式切換
   $('#theme-btn').addEventListener('click', () => {

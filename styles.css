@@ -577,3 +577,104 @@ h1 {
     transition-duration: 0.01ms !important;
   }
 }
+/* ---------- 地圖示意區塊（#5） ---------- */
+.map-block { margin: 14px 0; }
+.map-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.map-toggle {
+  flex: 0 0 auto;
+  padding: 7px 14px;
+  border: 1px solid var(--primary);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.map-toggle:hover { background: var(--primary-soft); }
+.map-area {
+  height: 240px;
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--surface-2);
+}
+/* leaflet.css 後載且 .leaflet-container 同為 (0,1,0)——提高 specificity
+   讓主題背景生效（tiles 載入前／載入失敗時看到的是暖色而非 #ddd） */
+.leaflet-container.map-area { background: var(--surface-2); }
+.map-foot {
+  margin-top: 8px;
+  font-size: 0.85rem;
+  color: var(--text-soft);
+}
+/* Leaflet popup 覆蓋：跟隨主題 token（深色模式自動跟隨） */
+.map-area .leaflet-popup-content-wrapper {
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+}
+.map-area .leaflet-popup-tip { background: var(--surface); }
+.map-area .leaflet-popup-content {
+  margin: 10px 12px;
+  font-family: inherit;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+.map-popup { min-width: 150px; max-width: 220px; }
+.map-popup-name { margin: 0 0 4px; font-weight: 700; color: var(--text); }
+.map-popup-status { margin: 0 0 2px; color: var(--text-soft); }
+.map-popup-dist { margin: 0 0 8px; color: var(--text-soft); }
+/* .map-area 前綴提高 specificity（(0,2,0)），才贏得了 leaflet.css 後載的
+   .leaflet-container a（(0,1,1)）——否則文字色會變成 Leaflet 藍 #0078A8 */
+.map-area .map-popup-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--surface);
+  font-weight: 600;
+  text-decoration: none;
+}
+.map-area .map-popup-nav:hover { background: var(--primary-strong); color: var(--surface); }
+/* 範圍圈／使用者位置點／編號 marker：CSS class＋var(--*) token 上色，
+   不在 JS 讀計算後樣式——深色模式自動跟隨；tiles 維持淺色 */
+.map-range-circle {
+  stroke: var(--primary);
+  fill: var(--primary);
+  fill-opacity: 0.07;
+}
+.map-user-dot {
+  fill: var(--primary);
+  stroke: var(--surface);
+  stroke-width: 3;
+}
+.map-marker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 2px solid var(--surface);
+  border-radius: 50%;
+  background: var(--primary);
+  color: var(--surface);
+  font-size: 0.75rem;
+  font-weight: 700;
+  box-shadow: var(--shadow);
+}
+.map-marker.winner {
+  width: 30px;
+  height: 30px;
+  font-size: 0.85rem;
+  box-shadow: 0 0 0 3px var(--amber), var(--shadow);
+}
