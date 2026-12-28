@@ -512,6 +512,7 @@ let mapRangeCircle = null;   // 搜尋範圍圈
 let mapUserDot = null;       // 使用者位置點
 let mapMarkers = [];         // 店家 marker（與 filteredPlaces() 同索引）
 let mapPendingFit = false;   // 下次展開時 fitBounds 到範圍圈
+let mapLastCenter = null;    // 視圖目前追蹤的位置（"lat,lon"）；位置變更時重新 fitBounds
 
 /** 半徑的中文標籤（與半徑 chip 文字一致） */
 function formatRadiusLabel(meters) {
@@ -567,6 +568,12 @@ function initMap() {
 function updateMapLayers() {
   if (!map || !state.location) return;
   const loc = state.location;
+
+  // 位置變更（例如使用者重新查詢地址）：視圖沒跟著新位置會看到舊區域——
+  // 偵測到中心改變就標記 fitBounds，讓範圍圈與 marker 回到視圖內
+  const centerKey = loc.lat + ',' + loc.lon;
+  if (mapLastCenter !== null && mapLastCenter !== centerKey) mapPendingFit = true;
+  mapLastCenter = centerKey;
 
   if (!mapRangeCircle) {
     mapRangeCircle = L.circle([loc.lat, loc.lon], {
