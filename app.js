@@ -590,6 +590,8 @@ function updateMapLayers() {
     mapUserDot.setLatLng([loc.lat, loc.lon]);
   }
 
+  // 重建前先關掉舊 popup——否則被濾掉的店家會留下幽靈 popup
+  map.closePopup();
   // marker 層先 clear 再重建；編號＝索引+1；winner 加金色光環
   mapMarkers.forEach((m) => map.removeLayer(m));
   mapMarkers = [];

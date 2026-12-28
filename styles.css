@@ -606,6 +606,9 @@ h1 {
   overflow: hidden;
   background: var(--surface-2);
 }
+/* leaflet.css 後載且 .leaflet-container 同為 (0,1,0)——提高 specificity
+   讓主題背景生效（tiles 載入前／載入失敗時看到的是暖色而非 #ddd） */
+.leaflet-container.map-area { background: var(--surface-2); }
 .map-foot {
   margin-top: 8px;
   font-size: 0.85rem;
@@ -629,7 +632,9 @@ h1 {
 .map-popup-name { margin: 0 0 4px; font-weight: 700; color: var(--text); }
 .map-popup-status { margin: 0 0 2px; color: var(--text-soft); }
 .map-popup-dist { margin: 0 0 8px; color: var(--text-soft); }
-.map-popup-nav {
+/* .map-area 前綴提高 specificity（(0,2,0)），才贏得了 leaflet.css 後載的
+   .leaflet-container a（(0,1,1)）——否則文字色會變成 Leaflet 藍 #0078A8 */
+.map-area .map-popup-nav {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -640,7 +645,7 @@ h1 {
   font-weight: 600;
   text-decoration: none;
 }
-.map-popup-nav:hover { background: var(--primary-strong); color: var(--surface); }
+.map-area .map-popup-nav:hover { background: var(--primary-strong); color: var(--surface); }
 /* 範圍圈／使用者位置點／編號 marker：CSS class＋var(--*) token 上色，
    不在 JS 讀計算後樣式——深色模式自動跟隨；tiles 維持淺色 */
 .map-range-circle {
