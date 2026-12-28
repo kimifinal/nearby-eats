@@ -12,6 +12,7 @@
 - 🕐 **營業時間**：依 OSM `opening_hours` 過濾——確定打烊的店家隱藏；沒有營業時間資料的保留並標「❓ 營業時間未知」（🟢＝營業中），轉盤與清單永遠只選得到現在開著的店。
 - 💾 **離線快取**：結果存於 localStorage，開啟時先顯示上次結果，再於背景靜默更新。
 - 🌙 **深色模式**：跟隨系統偏好，也可手動切換。
+- 🗺️ **地圖示意**：清單面板頂部的可收合地圖（Leaflet，本地 vendored）——範圍圈、編號 marker 與清單雙向聯動（點清單列定位、點 marker 看詳情）。預設收合，僅在使用者手動展開時才載入 OpenStreetMap tiles。
 - 🈶 **全繁體中文介面**、行動優先的響應式版面、暖色（橘/琥珀）配色。
 
 ## 如何本機執行
@@ -48,3 +49,4 @@
 - 智慧預設分類（依時段選正餐/咖啡甜點）為獨立函式 `smartDefaultCategory()`，可安全移除；使用者手動選過分類後永遠以手動選擇為準。
 - 導航按鈕連至 Google Maps（外部服務）：僅在使用者主動點擊時開啟，app 本身不對 Google 發送任何請求；連結為純座標 URL，不需 API key。
 - 營業時間過濾依賴 OSM `opening_hours` 標籤，許多店家沒有這份資料——這類店家會保留並標「營業時間未知」，不會被隱藏。評估採裝置本地時區；查詢異地地址時可能有時區差（已知限制）。解析器單元測試見 `tests/opening-hours.test.js`（`node --test tests/*.test.js`）。
+- 地圖使用 [Leaflet 1.9.4](https://leafletjs.com/)（BSD-2 授權），本地 vendored 於 `lib/leaflet/`（leaflet.js／leaflet.css／LICENSE 三檔，不下載 images/——divIcon 與文字縮放控制項不需要圖示資產）。Lazy-load 隱私立場：地圖區塊預設收合、每次載入不記憶展開狀態，OSM tiles 僅在使用者手動點「顯示地圖」後才請求，收合時不主動載入任何地圖資源。Tile 使用政策依 [OSM Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)： Attribution 顯示 '© OpenStreetMap contributors'。深色模式下 tiles 維持淺色（地圖影像不套深色濾鏡），marker／範圍圈／位置點則以 CSS token 跟隨主題。
