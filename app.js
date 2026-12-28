@@ -90,7 +90,6 @@ const state = {
   error: null,            // 最近一次抓取錯誤（字串）
   spinning: false,
   winnerId: '',           // #9：轉盤結果店家的 id（'' = 無）；高亮依 id 比對，不用索引
-  winner: null,           // #9：spin 結束時快照的完整 place 物件（結果卡與清單找不到時用）
   wheelRotation: 0,       // 轉盤目前角度（度）
   theme: null,            // 'light' | 'dark' | null（跟隨系統）
 };
@@ -475,7 +474,8 @@ function paramsMatch(req) {
 }
 
 function applyFetched(req, json) {
-  state.places = parsePlaces(json, state.location);
+  // 距離計算用請求時的快照座標：paramsMatch 通過時與 state.location 相同，但不依賴呼叫端前置條件
+  state.places = parsePlaces(json, { lat: req.lat, lon: req.lon });
   state.fetchedAt = Date.now();
   state.fromCache = false;
   placesMeta = { lat: req.lat, lon: req.lon, radius: req.radius };
@@ -497,7 +497,6 @@ async function refreshPlaces() {
   state.loading = true;
   state.error = null;
   state.winnerId = '';
-  state.winner = null;
   hideResult();
   renderAll();
 
@@ -1024,7 +1023,6 @@ function spinWheel() {
 
   state.spinning = true;
   state.winnerId = '';
-  state.winner = null;
   hideResult();
   updateSpinLock(); // #9：spin 期間鎖定分類／半徑／定位控制項
   updateSpinButtons();
@@ -1055,7 +1053,8 @@ function spinWheel() {
     // #9：結果以 id 標記；結果卡使用 spin 開始時清單的快照（永遠顯示轉出來的結果）
     const winner = places[target];
     state.winnerId = winner.id;
-    state.winner = winner;
+    // 先顯示快照結果卡：若 deferred params 不符需補抓，refreshPlaces() 會把它收起
+    showResult(winner);
     // #9：spin 期間延後套用的抓取結果——params 仍相符就套用，否則補抓一次
     if (spinDeferredApply) {
       const deferred = spinDeferredApply;
@@ -1070,7 +1069,6 @@ function spinWheel() {
     drawWheel();
     renderList();
     renderMap();
-    showResult(winner);
     updateSpinButtons();
   }
 
@@ -1143,7 +1141,6 @@ function hideResult() {
 function setLocation(loc) {
   state.location = { lat: loc.lat, lon: loc.lon, label: loc.label || '' };
   state.winnerId = '';
-  state.winner = null;
   hideResult();
   saveState();
   renderLocationLabel();
@@ -1172,7 +1169,6 @@ function bindEvents() {
     if (isNaN(radius) || radius === state.radius) return;
     state.radius = radius;
     state.winnerId = '';
-    state.winner = null;
     hideResult();
     saveState();
     renderChips();
@@ -1188,7 +1184,6 @@ function bindEvents() {
     state.category = cat;
     state.categoryTouched = true;
     state.winnerId = '';
-    state.winner = null;
     hideResult();
     saveState();
     renderChips();
@@ -1205,7 +1200,11 @@ function bindEvents() {
     btn.disabled = true;
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        btn.disabled = false;
+        btn.disabled = state.spinning; // spin 期間維持鎖定，updateSpinLock 會在 spin 結束時還原
+        if (state.spinning) {
+          showToast('轉盤計算中，請稍後再切換位置');
+          return;
+        }
         setLocation({
           lat: pos.coords.latitude,
           lon: pos.coords.longitude,
@@ -1214,7 +1213,7 @@ function bindEvents() {
         showToast('已改用目前位置');
       },
       (err) => {
-        btn.disabled = false;
+        btn.disabled = state.spinning; // spin 期間維持鎖定，updateSpinLock 會在 spin 結束時還原
         const messages = {
           1: '未取得定位權限，請在瀏覽器設定中允許',
           2: '無法取得位置，請確認定位服務已開啟',
@@ -1240,6 +1239,10 @@ function bindEvents() {
     btn.textContent = '查詢中…';
     try {
       const result = await geocodeAddress(address);
+      if (state.spinning) {
+        showToast('轉盤計算中，請稍後再查詢地址');
+        return;
+      }
       if (!result || isNaN(result.lat) || isNaN(result.lon)) {
         showToast('找不到這個地址，換個寫法試試');
         return;
@@ -1250,7 +1253,7 @@ function bindEvents() {
     } catch (err) {
       showToast('地址查詢失敗，請再試一次');
     } finally {
-      btn.disabled = false;
+      btn.disabled = state.spinning; // spin 期間維持鎖定，updateSpinLock 會在 spin 結束時還原
       btn.textContent = '🔍 查詢';
     }
   });
