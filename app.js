@@ -543,6 +543,30 @@ function filteredPlaces() {
   return list;
 }
 
+/**
+ * #13：重算開店狀態。openStatus 是抓取時間點的快照——頁面跨過打烊邊界
+ * （例如 21:00 開啟、23:00 仍在用）時，已打烊的店仍會通過過濾、被轉盤選中。
+ * 本函式以「現在」重新評估所有店家的 opening_hours（evaluateOpeningHours 為
+ * 純函式，零網路請求），有任何改變才 renderAll()；狀態無變時不做任何事，
+ * 避免多餘重繪。spin 期間（state.spinning）完全 no-op：若在轉盤動畫中翻轉
+ * 狀態，中選店家可能被濾出清單而失去高亮、結果卡與清單不一致——等 spin
+ * 結束後，下個 60 秒 tick 自然補上。
+ */
+function recomputeOpenStatus() {
+  if (state.spinning) return; // spin 期間禁止任何異動與渲染
+  const now = new Date(); // 一輪只取一次時間，確保所有店家基準一致
+  let changed = false;
+  for (const p of state.places) {
+    const s = evaluateOpeningHours(p.openingHours, now);
+    if (s !== p.openStatus) {
+      p.openStatus = s;
+      changed = true;
+    }
+  }
+  if (!changed) return; // 無變化：不渲染，避免多餘重繪
+  renderAll();
+}
+
 /* --------------------------------------------------------------------------
  * 地圖示意區塊（#5）
  *
@@ -1371,7 +1395,18 @@ function init() {
   renderChips();
   updateThemeButton();
   bindEvents();
+  // #13：快取清單還原後、首次渲染前先重算一次開店狀態，確保首屏即為
+  // 現況（快取的 openStatus 快照可能已過期）；無變化時為 no-op。
+  recomputeOpenStatus();
   renderAll();
+
+  // #13：每 60 秒重算開店狀態——openStatus 是抓取時間點的快照，頁面跨過
+  // 打烊時間邊界後過濾會過期（已打烊的店仍可被轉盤選中）。分頁返回前景
+  // 時（visibilitychange）也重算一次，覆蓋背景分頁節流計時器的情況。
+  setInterval(recomputeOpenStatus, 60000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) recomputeOpenStatus();
+  });
 
   // 隱私：尚未設定位置時完全不抓取資料，只顯示「設定位置」提示；
   // 已設定位置（localStorage 有儲存）時才抓取最新資料。
