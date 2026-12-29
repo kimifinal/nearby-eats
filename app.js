@@ -17,7 +17,8 @@ const CONFIG = {
   ],
   OVERPASS_TIMEOUT_MS: 55000,    // 單次請求 AbortController 逾時
   OVERPASS_MAX_ATTEMPTS: 3,      // 總共最多嘗試 3 次（含主要端點）
-  OVERPASS_RETRY_DELAY_MS: 4000, // 重試前的等待時間
+  OVERPASS_RETRY_DELAY_MS: 4000, // 指數退避基值：第 n 次失敗後等 4000 * 2^n 毫秒（#14）
+  OVERPASS_RETRY_AFTER_CAP_MS: 30000, // 429 時等待 Retry-After 的上限帽，避免異常標頭值造成長時間停頓（#14）
 
   NOMINATIM_URL: 'https://nominatim.openstreetmap.org/search',
 
@@ -53,12 +54,18 @@ const CONFIG = {
   SPIN_FULL_TURNS: 5,
 };
 
-/* Overpass 查詢模板（替換 {RADIUS}、{LAT}、{LON}） */
+/* Overpass 查詢模板（替換 {RADIUS}、{LAT}、{LON}）
+ * #14：
+ * - 輸出上限由 200 提高為 500——密集商圈 200 筆易於截斷，500 提高截斷門檻，
+ *   延遲成本經密集區實測屬可接受範圍（量測數字見 commit 說明；repo 不存放任何真實座標）。
+ * - 補查 relation——美食街、百貨美食層等大型設施可能只以 relation 標記；
+ *   out center 會為 relation 提供幾何中心座標供 parsePlaces 使用。 */
 const OVERPASS_QUERY_TEMPLATE =
   '[out:json][timeout:50];' +
   '(node["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:{RADIUS},{LAT},{LON});' +
-  'way["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:{RADIUS},{LAT},{LON}););' +
-  'out center 200;';
+  'way["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:{RADIUS},{LAT},{LON});' +
+  'relation["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:{RADIUS},{LAT},{LON}););' +
+  'out center 500;';
 
 /* 轉盤調色盤（暖色系，深淺相間提高相鄰扇形對比） */
 const WHEEL_PALETTE = [
@@ -432,10 +439,12 @@ function smartDefaultCategory() {
  * Overpass 資料層
  * ------------------------------------------------------------------------ */
 function buildOverpassQuery(radius, lat, lon) {
+  // #14：模板含 node／way／relation 三行，佔位符各出現三次——
+  // 必須用全域正則替換（字串模式的 replace 只換第一處）
   return OVERPASS_QUERY_TEMPLATE
-    .replace('{RADIUS}', String(radius))
-    .replace('{LAT}', lat.toFixed(6))
-    .replace('{LON}', lon.toFixed(6));
+    .replace(/\{RADIUS\}/g, String(radius))
+    .replace(/\{LAT\}/g, lat.toFixed(6))
+    .replace(/\{LON\}/g, lon.toFixed(6));
 }
 
 async function fetchOverpassOnce(endpoint, query) {
@@ -448,13 +457,29 @@ async function fetchOverpassOnce(endpoint, query) {
       body: 'data=' + encodeURIComponent(query),
       signal: controller.signal,
     });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    if (!resp.ok) {
+      // #14：錯誤附帶 status 供 fetchOverpassWithRetry 分類（4xx 不重試、429 讀 Retry-After）
+      const err = new Error('HTTP ' + resp.status);
+      err.status = resp.status;
+      if (resp.status === 429 && resp.headers && typeof resp.headers.get === 'function') {
+        const ra = parseFloat(resp.headers.get('Retry-After'));
+        if (Number.isFinite(ra) && ra >= 0) err.retryAfter = ra; // 秒
+      }
+      throw err;
+    }
     const text = await resp.text();
     let json;
     try {
       json = JSON.parse(text);
     } catch (e) {
       throw new Error('回應不是有效的 JSON');
+    }
+    // #14 remark 攔截：Overpass 以 remark 提示部分失敗、查詢截斷或執行期錯誤。
+    // 取捨：只要 remark 存在就整份視為失敗（throw），即使 elements 非空——
+    // remark 在時結果可能不完整，若照常回傳，殘缺清單會覆寫掉原本正確的資料快取，
+    // 比直接失敗更糟；丟錯後交給既有重試／備援端點機制接手。
+    if (json && json.remark) {
+      throw new Error('Overpass 伺服器提示：' + String(json.remark));
     }
     if (!json || !Array.isArray(json.elements)) throw new Error('回應格式不符');
     return json;
@@ -465,7 +490,13 @@ async function fetchOverpassOnce(endpoint, query) {
 
 /**
  * 抓取附近據點：最多 CONFIG.OVERPASS_MAX_ATTEMPTS 次嘗試，
- * 端點依序輪替（主要 → 備援 → 主要），每次失敗後等待約 4 秒。
+ * 端點依序輪替（主要 → 備援 → 主要）。
+ * #14 重試策略分類：
+ * - 4xx（除 429）：查詢或參數錯誤，換備援端點也救不了 → 立即失敗不重試；
+ * - 429：依伺服器 Retry-After（秒）等待後進入下一輪，等待上限帽為
+ *   OVERPASS_RETRY_AFTER_CAP_MS（異常大的標頭值取帽值）；無標頭時退回基值；
+ * - 其他錯誤（5xx／網路／逾時／remark）：指數退避——第 n 次失敗後等
+ *   OVERPASS_RETRY_DELAY_MS * 2^n 毫秒——MAX_ATTEMPTS=3 下實際等待 4s → 8s，最後一輪不再等待。
  */
 async function fetchOverpassWithRetry(query) {
   let lastError = null;
@@ -475,17 +506,37 @@ async function fetchOverpassWithRetry(query) {
       return await fetchOverpassOnce(endpoint, query);
     } catch (err) {
       lastError = err;
+      const status = (err && typeof err.status === 'number') ? err.status : null;
+      // 4xx（除 429）→ 立即失敗：此類錯誤來自請求本身，重試或換端點都無效
+      if (status !== null && status >= 400 && status < 500 && status !== 429) {
+        throw err;
+      }
       if (attempt < CONFIG.OVERPASS_MAX_ATTEMPTS - 1) {
-        await sleep(CONFIG.OVERPASS_RETRY_DELAY_MS);
+        let delayMs;
+        if (status === 429) {
+          const ra = (err && typeof err.retryAfter === 'number') ? err.retryAfter : null;
+          delayMs = (ra !== null)
+            ? Math.min(ra * 1000, CONFIG.OVERPASS_RETRY_AFTER_CAP_MS)
+            : CONFIG.OVERPASS_RETRY_DELAY_MS;
+        } else {
+          delayMs = CONFIG.OVERPASS_RETRY_DELAY_MS * Math.pow(2, attempt);
+        }
+        await sleep(delayMs);
       }
     }
   }
   throw lastError || new Error('Overpass 連線失敗');
 }
 
-/** 解析 Overpass elements → 據點陣列（無名略過、補距離、依距離排序） */
+/** 解析 Overpass elements → 據點陣列（無名略過、去重、補距離、依距離排序） */
 function parsePlaces(json, origin) {
   const places = [];
+  // #14 node/way 去重：同一間店可能同時以 node 與 way 標記（OSM 資料重複）。
+  // key＝名稱＋座標分桶（toFixed(4)，約 11 公尺一格）。issue 原文「取整到約 20 公尺」，
+  // toFixed(4) 的格子略細；同名兩點恰好落在相鄰格子邊界時會漏網——這是近似去重，
+  // 可接受。不同名稱即使同座標也不去重（可能是同棟樓的不同店家）；名稱未做 trim——
+  // 「 店A」與「店A」視為不同名稱，方向保守（寧可漏併、不可誤併）；同 key 保留第一筆。
+  const seen = new Set();
   for (const el of json.elements || []) {
     const tags = el.tags;
     if (!tags || !tags.name) continue; // 略過沒有名字的設施
@@ -500,6 +551,10 @@ function parsePlaces(json, origin) {
     } else {
       continue; // 無座標可用，略過
     }
+
+    const key = String(tags.name) + '|' + lat.toFixed(4) + ',' + lon.toFixed(4);
+    if (seen.has(key)) continue; // 同名稱同座標桶 → 重複標記，保留第一筆
+    seen.add(key);
 
     const openingHours = tags['opening_hours'] || '';
     places.push({
