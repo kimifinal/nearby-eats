@@ -329,10 +329,91 @@ function loadState() {
     if (!raw) return null;
     const data = JSON.parse(raw);
     if (!data || data.version !== CONFIG.STORAGE_VERSION) return null;
-    return data;
+    // #15：回傳前消毒——localStorage 是同源共用瀏覽器才能寫入的不可信儲存，
+    // 欄位型別異常（lat/lon 非數字、cuisine 非字串、distance 缺失等）會使
+    // showResult 的字串操作拋錯或清單顯示 NaN；統一交給 normalizeSavedState
+    // 修補或丟棄，渲染層永遠只拿到合規資料。
+    return normalizeSavedState(data);
   } catch (e) {
     return null;
   }
+}
+
+/**
+ * #15：不可信 JSON 的一次性 schema 驗證（純函式，無副作用）。
+ * 吃 JSON.parse 的結果，回傳消毒後的狀態物件；data 非物件／不可用時回傳 null
+ * （呼叫端視為無快取，走既有的重新抓取路徑）。
+ * 規則：
+ * - 數字欄位一律用 Number.isFinite 把關——可同時抓掉 NaN、Infinity 與字串；
+ *   JSON.parse('1e999') 會產生 Infinity，必須防。
+ * - 不合規的欄位以安全預設值修補；不合規的 places 項直接丟棄。
+ * - 消毒後的不變量：cuisine 必為字串（showResult 的 replace 安全）、
+ *   distance 必為有限數字（清單與結果卡永不顯示 NaN）、
+ *   placesMeta 要嘛是 {lat,lon,radius} 三欄位要嘛是 null（#12 判定快取有效與否）。
+ */
+function normalizeSavedState(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+
+  const out = { version: CONFIG.STORAGE_VERSION };
+
+  // location：必須是「物件且 lat/lon 為有限數字」，否則視為尚未設定位置（null）
+  // ——init 不還原位置、結尾的抓取門檻（state.location 存在才抓）保證不自動抓取
+  const loc = data.location;
+  if (loc && typeof loc === 'object'
+    && Number.isFinite(loc.lat) && Number.isFinite(loc.lon)) {
+    out.location = { lat: loc.lat, lon: loc.lon, label: typeof loc.label === 'string' ? loc.label : '' };
+  } else {
+    out.location = null;
+  }
+
+  // radius：有限數字且 > 0 才保留，否則用初始預設值
+  out.radius = Number.isFinite(data.radius) && data.radius > 0
+    ? data.radius
+    : CONFIG.DEFAULT_RADIUS;
+
+  // category：字串且為 CATEGORIES 的有效鍵才保留，否則 'all'；
+  // categoryTouched 只保留 boolean，否則 false（智慧預設照常適用）
+  out.category = typeof data.category === 'string'
+    && Object.prototype.hasOwnProperty.call(CONFIG.CATEGORIES, data.category)
+    ? data.category
+    : 'all';
+  out.categoryTouched = typeof data.categoryTouched === 'boolean' ? data.categoryTouched : false;
+
+  // theme：只接受 'light'／'dark'，否則 null（跟隨系統，與初始態相同）
+  out.theme = data.theme === 'light' || data.theme === 'dark' ? data.theme : null;
+
+  // fetchedAt：有限數字且 >= 0 才保留，否則 0——
+  // 0 會讓 #12 的 TTL 檢查必然過期 → 快取無效 → 重抓（安全方向）
+  out.fetchedAt = Number.isFinite(data.fetchedAt) && data.fetchedAt >= 0 ? data.fetchedAt : 0;
+
+  // placesMeta（#12）：物件且 lat/lon/radius 皆為有限數字 → 只保留這三個欄位；
+  // 否則 null → metaMatches 不成立 → 不還原快取清單，由 init 結尾重抓
+  const meta = data.placesMeta;
+  if (meta && typeof meta === 'object' && !Array.isArray(meta)
+    && Number.isFinite(meta.lat) && Number.isFinite(meta.lon) && Number.isFinite(meta.radius)) {
+    out.placesMeta = { lat: meta.lat, lon: meta.lon, radius: meta.radius };
+  } else {
+    out.placesMeta = null;
+  }
+
+  // places：必須陣列；逐項過濾，只保留「物件且 lat/lon 為有限數字、
+  // name 為非空字串、cuisine 為字串、distance 為有限數字」的資料。
+  // 其他欄位（id/address/openingHours 等）原樣保留；openingHours 的
+  // coercion 與 openStatus 重算留在 init 還原區塊的既有邏輯，這裡不動。
+  out.places = [];
+  if (Array.isArray(data.places)) {
+    for (const p of data.places) {
+      if (p && typeof p === 'object'
+        && Number.isFinite(p.lat) && Number.isFinite(p.lon)
+        && typeof p.name === 'string' && p.name.trim() !== ''
+        && typeof p.cuisine === 'string'
+        && Number.isFinite(p.distance)) {
+        out.places.push(p);
+      }
+    }
+  }
+
+  return out;
 }
 
 /* --------------------------------------------------------------------------
@@ -1296,6 +1377,18 @@ function bindEvents() {
     updateThemeButton();
     saveState();
     renderWheel();
+  });
+
+  // #17：清除位置與快取——共用／轉贈裝置時的隱私出口。
+  // 確認後移除整個儲存鍵並重新載入頁面：reload 後回到「尚未設定位置」的
+  // 初始態，init 結尾的抓取門檻（state.location 存在才抓）保證不會自動
+  // 發出任何網路請求；取消則立即返回、零副作用。點擊本身零網路請求。
+  $('#clear-data-btn').addEventListener('click', () => {
+    if (!window.confirm('清除儲存的位置與快取資料？頁面將重新載入。')) return;
+    try {
+      localStorage.removeItem(CONFIG.STORAGE_KEY);
+    } catch (e) { /* 儲存不可用時本來就沒存任何東西，直接重載即可 */ }
+    location.reload();
   });
 
   // 視窗大小變更時重繪轉盤
