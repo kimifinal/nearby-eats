@@ -708,10 +708,16 @@ function initMap() {
   // 先給初始視圖讓地圖進入 loaded 狀態——否則範圍圈的 getBounds() 無法投影，
   // 後續 fitBounds 會拋錯（層已加入但地圖未完成初始化）
   if (state.location) map.setView([state.location.lat, state.location.lon], 13);
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  const tileLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19,
     attribution: '© OpenStreetMap contributors',
-  }).addTo(map);
+  });
+  // #16：tile 載入失敗提示——任一 tile 失敗即顯示，任一成功載入自動隱藏（恢復）；
+  // 提示元素在 #map-area 內部，收合時隨容器一併隱藏
+  const tileErrEl = $('#map-tile-error');
+  tileLayer.on('tileerror', () => { if (tileErrEl) tileErrEl.hidden = false; });
+  tileLayer.on('tileload', () => { if (tileErrEl) tileErrEl.hidden = true; });
+  tileLayer.addTo(map);
   updateMapLayers();
 }
 

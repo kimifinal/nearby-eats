@@ -678,3 +678,22 @@ h1 {
   font-size: 0.85rem;
   box-shadow: 0 0 0 3px var(--amber), var(--shadow);
 }
+/* #16：tile 載入失敗提示——疊在地圖區底部；pointer-events:none 不擋地圖操作 */
+.map-tile-error {
+  position: absolute;
+  /* 36px：避開右下角 attribution 帶（.leaflet-bottom 同為 z-1000，DOM 後者勝出） */
+  bottom: 36px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1000;
+  pointer-events: none;
+  max-width: 90%;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 0.85rem;
+  text-align: center;
+  background: var(--surface);
+  color: var(--danger);
+  border: 1px solid var(--danger);
+  box-shadow: var(--shadow);
+}

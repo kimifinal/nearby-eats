@@ -31,9 +31,9 @@
 
 ## 如何部署
 
-純靜態檔案（`index.html`、`styles.css`、`app.js`），任何靜態主機都可直接部署：
+純靜態檔案（`index.html`、`styles.css`、`app.js`，以及 **`lib/` 目錄整包**——Leaflet 函式庫三檔：leaflet.js、leaflet.css、LICENSE），任何靜態主機都可直接部署：
 
-- **GitHub Pages**：把這三個檔案推到 repository，在 Settings → Pages 選擇分支與根目錄即可。
+- **GitHub Pages**：把整個 repo（至少上述檔案與 `lib/`）推到 repository，在 Settings → Pages 選擇分支與根目錄即可。
 - 或其他任何靜態託管（Netlify、Cloudflare Pages、nginx…），無需建置指令。
 
 ## 資料來源與 Attribution
@@ -49,4 +49,4 @@
 - 智慧預設分類（依時段選正餐/咖啡甜點）為獨立函式 `smartDefaultCategory()`，可安全移除；使用者手動選過分類後永遠以手動選擇為準。
 - 導航按鈕連至 Google Maps（外部服務）：僅在使用者主動點擊時開啟，app 本身不對 Google 發送任何請求；連結為純座標 URL，不需 API key。
 - 營業時間過濾依賴 OSM `opening_hours` 標籤，許多店家沒有這份資料——這類店家會保留並標「營業時間未知」，不會被隱藏。評估採裝置本地時區；查詢異地地址時可能有時區差（已知限制）。解析器單元測試見 `tests/opening-hours.test.js`（`node --test tests/*.test.js`）。
-- 地圖使用 [Leaflet 1.9.4](https://leafletjs.com/)（BSD-2 授權），本地 vendored 於 `lib/leaflet/`（leaflet.js／leaflet.css／LICENSE 三檔，不下載 images/——divIcon 與文字縮放控制項不需要圖示資產）。Lazy-load 隱私立場：地圖區塊預設收合、每次載入不記憶展開狀態，OSM tiles 僅在使用者手動點「顯示地圖」後才請求，收合時不主動載入任何地圖資源。Tile 使用政策依 [OSM Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)： Attribution 顯示 '© OpenStreetMap contributors'。深色模式下 tiles 維持淺色（地圖影像不套深色濾鏡），marker／範圍圈／位置點則以 CSS token 跟隨主題。
+- 地圖使用 [Leaflet 1.9.4](https://leafletjs.com/)（BSD-2 授權），本地 vendored 於 `lib/leaflet/`（leaflet.js／leaflet.css／LICENSE 三檔，不下載 images/——divIcon 與文字縮放控制項不需要圖示資產）。Lazy-load 隱私立場：地圖區塊預設收合、每次載入不記憶展開狀態；Leaflet 函式庫檔案（leaflet.js／leaflet.css）隨頁面本機載入（無任何外部請求），OSM tiles 僅在使用者手動展開地圖（點「顯示地圖」或點清單列）後才請求。tile 載入失敗（離線／網路問題）時地圖區會顯示提示，恢復後自動隱藏。Tile 使用政策依 [OSM Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)： Attribution 顯示 '© OpenStreetMap contributors'。深色模式下 tiles 維持淺色（地圖影像不套深色濾鏡），marker／範圍圈／位置點則以 CSS token 跟隨主題。

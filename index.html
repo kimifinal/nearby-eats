@@ -99,7 +99,10 @@
               <button class="map-toggle" id="map-toggle" type="button" aria-expanded="false" aria-controls="map-area">🗺️ 顯示地圖</button>
               <span class="hint" id="map-hint"></span>
             </div>
-            <div class="map-area" id="map-area" hidden></div>
+            <div class="map-area" id="map-area" hidden>
+              <!-- #16：OSM tile 載入失敗提示（離線／網路問題）——tileerror 顯示、tileload 恢復自動隱藏 -->
+              <div id="map-tile-error" class="map-tile-error" role="status" hidden>⚠️ 地圖圖塊載入失敗，請確認網路連線</div>
+            </div>
             <div class="map-foot" id="map-foot" hidden>點 marker 看詳情・點清單中的店家定位到地圖</div>
           </div>
 
