@@ -1057,6 +1057,25 @@ function cssVar(name, fallback) {
   return v || fallback;
 }
 
+/* #19：轉盤繪製快取——尺寸/DPR/主題色與店名量測。
+ * 動機：spin 動畫 4.2 秒×60fps≈250 幀，原本 drawWheel() 每幀重讀
+ * canvas.clientWidth 與 devicePixelRatio、呼叫 4 次 getComputedStyle（經 cssVar
+ * 取主題色）、店名截斷又逐字 measureText——低階手機易掉幀。
+ * 失效點＝renderWheel() 進入時（init 首渲染、主題切換、resize debounce、
+ * renderAll 的資料／分類／開店狀態更新皆會經過）；drawWheel() 內部 lazy
+ * 重算（快取為 null／缺項才算）。spin 的 frame()/finish() 直接呼叫
+ * drawWheel()、不經 renderWheel，動畫期間快取全程有效：零
+ * getComputedStyle、零尺寸重讀、零重複店名量測；主題切換/resize 後
+ * 下一幀必然使用新值。 */
+let wheelEnvCache = null;         // { cssSize, dpr, surface, textCol, borderCol, primary }｜null＝尚未計算或已失效
+let wheelLabelCache = new Map();  // 店名截斷快取：key＝font＋\u0000＋maxLen＋\u0000＋原店名 → 截斷後標籤
+
+/** #19：失效轉盤快取——唯一呼叫點是 renderWheel() 進入時 */
+function invalidateWheelCache() {
+  wheelEnvCache = null;
+  wheelLabelCache.clear();
+}
+
 function drawWheel() {
   const canvas = $('#wheel');
   if (!canvas) return;
@@ -1064,10 +1083,33 @@ function drawWheel() {
   const places = filteredPlaces();
   const winIdx = findWinnerIdx(places); // #9：中獎高亮依 id 比對
 
-  const cssSize = canvas.clientWidth || 320;
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(cssSize * dpr);
-  canvas.height = Math.round(cssSize * dpr);
+  // #19：lazy 重算——僅快取為 null（首幀或失效後）才讀尺寸/DPR 與主題色；
+  // spin 期間每幀直接命中快取（零 getComputedStyle、零尺寸重讀）。
+  if (!wheelEnvCache) {
+    const cssSize = canvas.clientWidth || 320;
+    const dpr = window.devicePixelRatio || 1;
+    wheelEnvCache = {
+      cssSize: cssSize,
+      dpr: dpr,
+      surface: cssVar('--surface', '#ffffff'),
+      textCol: cssVar('--text', '#3a2a1a'),
+      borderCol: cssVar('--border', '#ead9c2'),
+      primary: cssVar('--primary', '#b8430c')
+    };
+  }
+  const cssSize = wheelEnvCache.cssSize;
+  const dpr = wheelEnvCache.dpr;
+
+  // #19：僅目標尺寸改變時才重寫點陣圖——賦值 width/height 會清空 canvas
+  // 點陣圖並重置繪製狀態（重新分配，低階裝置昂貴）；spin 期間尺寸
+  // 不變，跳過多餘重設。下方 clearRect 照常清空，且繪製用到的狀態
+  // （fillStyle/font/lineWidth/shadow 等）每幀都在使用前明確設定或包在
+  // save/restore 內，像素輸出不變。
+  const targetSize = Math.round(cssSize * dpr);
+  if (canvas.width !== targetSize || canvas.height !== targetSize) {
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+  }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   const w = cssSize;
@@ -1079,10 +1121,10 @@ function drawWheel() {
 
   ctx.clearRect(0, 0, w, h);
 
-  const surface = cssVar('--surface', '#ffffff');
-  const textCol = cssVar('--text', '#3a2a1a');
-  const borderCol = cssVar('--border', '#ead9c2');
-  const primary = cssVar('--primary', '#b8430c');
+  const surface = wheelEnvCache.surface;
+  const textCol = wheelEnvCache.textCol;
+  const borderCol = wheelEnvCache.borderCol;
+  const primary = wheelEnvCache.primary;
 
   // 外圈
   ctx.beginPath();
@@ -1152,16 +1194,27 @@ function drawWheel() {
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
       const fontSize = Math.max(9, Math.min(14, radius * 0.055));
-      ctx.font = '600 ' + fontSize + 'px ' + CANVAS_FONT;
+      const labelFont = '600 ' + fontSize + 'px ' + CANVAS_FONT;
+      ctx.font = labelFont;
       ctx.fillStyle = '#ffffff';
       ctx.shadowColor = 'rgba(0,0,0,0.45)';
       ctx.shadowBlur = 3;
       const maxLen = radius - hubRadius - 14;
-      let label = places[i].name;
-      while (label.length > 1 && ctx.measureText(label).width > maxLen) {
-        label = label.slice(0, -1);
+      // #19：店名截斷 memoize——key 涵蓋所有影響結果的因素：font 與 maxLen
+      // （二者隨 canvas 尺寸變，尺寸改變必經 renderWheel 失效，雙重保險）
+      // 與原始店名。命中時零 measureText；快取隨失效整批清空，也避免資料
+      // 更新換店名後無限累積（單次 spin 至多 500 家，無需 LRU）。
+      const labelKey = labelFont + '\u0000' + maxLen + '\u0000' + places[i].name;
+      let label = wheelLabelCache.get(labelKey);
+      if (label === undefined) {
+        let t = places[i].name;
+        while (t.length > 1 && ctx.measureText(t).width > maxLen) {
+          t = t.slice(0, -1);
+        }
+        if (t !== places[i].name) t = t.slice(0, -1) + '…';
+        wheelLabelCache.set(labelKey, t);
+        label = t;
       }
-      if (label !== places[i].name) label = label.slice(0, -1) + '…';
       ctx.fillText(label, radius - 10, 0);
       ctx.restore();
     }
@@ -1183,6 +1236,11 @@ function drawWheel() {
 }
 
 function renderWheel() {
+  // #19：快取失效點——init 首渲染、主題切換、resize debounce、renderAll
+  // （資料／分類／開店狀態更新）皆經此函式；失效後 drawWheel 會 lazy 重算
+  // 尺寸/DPR/主題色與店名量測，確保下一幀使用新值。spin 的 frame()/finish()
+  // 直接呼叫 drawWheel、不經此函式——動畫期間快取全程有效（每幀零讀取）。
+  invalidateWheelCache();
   drawWheel();
 }
 
