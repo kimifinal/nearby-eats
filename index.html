@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>附近吃什麼｜美食轉盤</title>
   <meta name="description" content="附近的美食轉盤：從 OpenStreetMap 即時查詢你所在位置的餐廳、速食、咖啡與甜點，轉一下決定今天吃什麼。">
+  <!-- #20：儲存鍵單一來源——app.js 與頁尾防 FOUC 腳本皆由此 meta 讀取鍵名 -->
+  <meta name="storage-key" content="nearby-eats.v1">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbf3e7">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#191210">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='0.9em' font-size='90'%3E%F0%9F%8D%9C%3C/text%3E%3C/svg%3E">
@@ -79,10 +81,8 @@
             <p class="result-eyebrow">今天吃這個 👇</p>
             <p id="result-name" class="result-name"></p>
             <div id="result-badges" class="badges"></div>
-            <a id="result-nav" class="result-nav" href="#" target="_blank" rel="noopener noreferrer">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-              <span>導航前往</span>
-            </a>
+            <!-- #20：圖示與文字由 app.js 於 init 以 NAV_ICON_SVG 注入（單一來源），此處不再內嵌 SVG -->
+            <a id="result-nav" class="result-nav" href="#" target="_blank" rel="noopener noreferrer"></a>
           </div>
 
           <div id="status" class="status" role="status"></div>
@@ -124,9 +124,14 @@
 
   <script>
     // 預先設定主題，避免深色模式使用者看到瞬間的淺色閃光。邏輯與 app.js 的 applyTheme() 一致。
+    // #20：儲存鍵改自 head 的 <meta name="storage-key"> 讀取（單一來源，不再硬編碼字面值）；
+    // meta 缺失或內容為空時靜默跳過、維持預設主題（best-effort 設計）。
     (function () {
       try {
-        var saved = JSON.parse(localStorage.getItem('nearby-eats.v1') || '{}');
+        var meta = document.querySelector('meta[name="storage-key"]');
+        var key = meta && meta.getAttribute('content');
+        if (!key) return; // meta 缺失：維持預設主題
+        var saved = JSON.parse(localStorage.getItem(key) || '{}');
         var t = saved.theme;
         var dark = t === 'dark' || (t !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
         document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');

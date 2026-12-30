@@ -8,6 +8,26 @@
 /* --------------------------------------------------------------------------
  * 設定（單一來源：所有常數集中於此）
  * ------------------------------------------------------------------------ */
+
+/* #20：STORAGE_KEY 單一來源——鍵名只定義在 index.html 的
+ * <meta name="storage-key">，本檔於載入時讀取。
+ * 策略：明確失敗（loud failure）——瀏覽器執行期若 meta 缺失或內容為空，
+ * 立即丟錯、不退回任何備援鍵。理由：(1) 備援字面值會違反「鍵名全 repo
+ * 僅一處」的約束；(2) 靜默備援鍵會造成讀寫鍵不一致，讓既有使用者的
+ * 快取無故「遺失」；(3) 此鍵的所有使用點都包在 try/catch 內，延遲讀取
+ * 的錯誤將被吞掉——故必須在載入時（頂層、未捕捉）讀取，失敗才足夠明確。
+ * 單元測試沙盒以函式作用域載入本檔，注入的 document 沒有 querySelector：
+ * 該環境跳過讀取、回傳 null（測試不曾存取此鍵）。 */
+function readStorageKeyFromMeta() {
+  if (typeof document.querySelector !== 'function') return null;
+  const meta = document.querySelector('meta[name="storage-key"]');
+  const key = meta && meta.getAttribute('content');
+  if (!key) {
+    throw new Error('STORAGE_KEY 缺少：index.html 必須提供 <meta name="storage-key" content="...">');
+  }
+  return key;
+}
+
 const CONFIG = {
   // 隱私說明：本程式不含任何硬編碼座標；位置只在執行期由瀏覽器定位或 Nominatim 取得。
   // Overpass 端點：第一個為主要，其後為備援（重試時輪流使用）
@@ -26,7 +46,7 @@ const CONFIG = {
   // 主動點擊時開啟，app 本身不對 Google 發送任何請求（#4）。
   GMAPS_NAV_URL: 'https://www.google.com/maps/dir/?api=1&destination={LAT},{LON}',
 
-  STORAGE_KEY: 'nearby-eats.v1',
+  STORAGE_KEY: readStorageKeyFromMeta(), // #20：鍵名單一來源，見上方 readStorageKeyFromMeta
   STORAGE_VERSION: 1,
   CACHE_TTL_MS: 30 * 60 * 1000, // #12：快取有效時長——超過則不還原清單，直接重新抓取
 
@@ -77,7 +97,9 @@ const WHEEL_PALETTE = [
 /* Canvas 用字型（含中文堆疊） */
 const CANVAS_FONT = '-apple-system, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif';
 
-/* 導航圖示：紙飛機（內嵌 SVG，currentColor 跟隨主題色；#4） */
+/* 導航圖示：紙飛機（內嵌 SVG，currentColor 跟隨主題色；#4）
+ * #20：此常數為導航圖示的唯一來源——result-nav（init 時注入）、地圖彈窗
+ * 與清單列皆由此注入；index.html 不再內嵌 SVG 複本。 */
 const NAV_ICON_SVG =
   '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
   '<polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
@@ -577,7 +599,10 @@ function parsePlaces(json, origin) {
  * Nominatim 地址 geocoding
  * ------------------------------------------------------------------------ */
 async function geocodeAddress(address) {
-  const url = CONFIG.NOMINATIM_URL + '?format=json&limit=1&q=' + encodeURIComponent(address);
+  // #20：加 accept-language=zh-TW，讓 Nominatim 優先以繁體中文回傳結果，
+  // 且此參數優先於瀏覽器的 Accept-Language 請求標頭。（Nominatim 並未
+  // 定義 lang 參數——實測會被靜默忽略；countrycodes 屬產品決策，本次不加，見 #20。）
+  const url = CONFIG.NOMINATIM_URL + '?format=json&limit=1&accept-language=zh-TW&q=' + encodeURIComponent(address);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
@@ -1353,7 +1378,8 @@ function showResult(place) {
   distBadge.textContent = '📍 ' + formatDistance(place.distance);
   badges.appendChild(distBadge);
 
-  // 導航連結（#4）：HTML 內的靜態元素，此處只更新目標與無障礙標籤
+  // 導航連結（#4）：錨點為 HTML 靜態元素；圖示與文字已於 init 由
+  // NAV_ICON_SVG 注入（#20 單一來源），此處只更新目標與無障礙標籤
   const navLink = $('#result-nav');
   navLink.href = googleMapsNavUrl(place);
   navLink.setAttribute('aria-label', '在 Google 地圖導航至 ' + place.name);
@@ -1458,13 +1484,17 @@ function bindEvents() {
   // 地址查詢（Nominatim）
   $('#addr-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const btn = e.target.querySelector('button[type="submit"]');
+    // #20：顯式重入守衛——查詢進行中（按鈕已停用）時忽略本次提交，
+    // 防止 Enter 隱含提交或 form.requestSubmit() 等路徑繞過停用狀態、
+    // 重複發送 Nominatim 請求（實測 requestSubmit() 確實會繞過）。
+    if (btn.disabled) return;
     const input = $('#addr-input');
     const address = input.value.trim();
     if (!address) {
       showToast('請輸入地址');
       return;
     }
-    const btn = e.target.querySelector('button[type="submit"]');
     btn.disabled = true;
     btn.textContent = '查詢中…';
     try {
@@ -1622,6 +1652,12 @@ function init() {
   if (!state.categoryTouched) {
     state.category = smartDefaultCategory();
   }
+
+  // #20：導航圖示單一來源——將 NAV_ICON_SVG＋文字注入 #result-nav
+  // （index.html 不再內嵌，消除兩份複本不同步的風險）。result-card
+  // 預設 hidden，注入無 FOUC 問題；noscript 路徑卡片永不顯示，
+  // 空錨點無視覺影響。
+  $('#result-nav').innerHTML = NAV_ICON_SVG + '<span>導航前往</span>';
 
   renderLocationLabel();
   renderChips();
