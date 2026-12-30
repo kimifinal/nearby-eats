@@ -13,7 +13,9 @@
   --text: #3a2a1a;
   --text-soft: #8a7358;
   --border: #ead9c2;
-  --primary: #e8590c;
+  /* #18：主色加深達 WCAG AA——實測對比度：對白卡 5.46、對頁面背景 4.96、
+     白字對主色 5.46（原 #e8590c 僅 3.58／3.25／3.58，未達 4.5）；色相維持橘色 */
+  --primary: #b8430c;
   --primary-strong: #d9480f;
   --primary-soft: #ffe8cc;
   --amber: #f59f00;
@@ -78,6 +80,14 @@ body {
   color: var(--text);
   line-height: 1.6;
   min-height: 100vh;
+}
+
+/* #18：全站鍵盤聚焦圈——:focus-visible 只在鍵盤導覽時出現、滑鼠點擊不顯示；
+   覆蓋按鈕／連結／輸入框／清單列等所有可聚焦元素。
+   （.addr-form input:focus 選擇器更具體，該輸入框維持原有樣式，無衝突） */
+:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 .container {
@@ -488,6 +498,7 @@ h1 {
   background: var(--surface-2);
   border: 1px solid transparent;
   font-size: 0.92rem;
+  cursor: pointer; /* #18：列可點擊定位到地圖（#5）——指標提示，配合 role="button" */
 }
 .place-item.winner {
   border-color: var(--primary);
