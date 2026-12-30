@@ -930,6 +930,12 @@ function renderList() {
   places.forEach((p, i) => {
     const li = document.createElement('li');
     li.className = 'place-item' + (i === listWinIdx ? ' winner' : '');
+    // #18：清單列是可點擊的按鈕（點擊→定位到地圖，#5）——補上 role 與 tabindex
+    // 讓鍵盤可聚焦；Enter／Space 由 bindEvents 的事件委派處理（清單重繪後仍有效）。
+    // 列內另有導航連結（.place-nav）保持原本可聚焦元素不變。
+    li.setAttribute('role', 'button');
+    li.tabIndex = 0;
+    li.dataset.placeId = p.id;
 
     // 營業狀態指示（#3）：🟢＝營業中；❓＝營業時間未知（無資料、保留顯示）
     const status = document.createElement('span');
@@ -1076,7 +1082,7 @@ function drawWheel() {
   const surface = cssVar('--surface', '#ffffff');
   const textCol = cssVar('--text', '#3a2a1a');
   const borderCol = cssVar('--border', '#ead9c2');
-  const primary = cssVar('--primary', '#e8590c');
+  const primary = cssVar('--primary', '#b8430c');
 
   // 外圈
   ctx.beginPath();
@@ -1430,6 +1436,20 @@ function bindEvents() {
 
   // 地圖收合／展開（#5）：lazy-load——首次展開才建立地圖實例與載入 tiles
   $('#map-toggle').addEventListener('click', toggleMap);
+
+  // #18：清單列鍵盤操作（事件委派）——清單隨抓取重繪，容器層監聽器永久有效，
+  // 重繪後鍵盤操作仍然成立。Enter／Space 觸發與點擊相同動作（定位到地圖，#5）；
+  // Space 須 preventDefault 阻擋頁面滾動（標準按鈕行為）。按鍵來源若是列內
+  // 導航連結（.place-nav）則不攔截，交給連結原生行為處理。
+  $('#place-list').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const li = e.target.closest('.place-item');
+    if (!li) return;
+    if (e.target.closest('.place-nav')) return;
+    e.preventDefault();
+    const place = state.places.find((p) => p.id === li.dataset.placeId);
+    if (place) focusPlaceOnMap(place);
+  });
 
   // 深色模式切換
   $('#theme-btn').addEventListener('click', () => {
