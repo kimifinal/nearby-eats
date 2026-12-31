@@ -511,6 +511,8 @@ h1 {
 
 /* 導航按鈕（紙飛機，#4） */
 .place-nav {
+  /* #7：作為 ::after 擴大熱區的定位基準（視覺尺寸不變） */
+  position: relative;
   flex: none;
   align-self: center;
   display: inline-flex;
@@ -523,6 +525,16 @@ h1 {
   background: var(--surface);
   color: var(--primary);
   transition: border-color 0.15s ease, background 0.15s ease;
+}
+/* #7：觸控熱區擴大至 44×44px（iOS HIG 建議值）——以 ::after 向外延伸 7px，
+   視覺尺寸與版面維持 30×30 不變；熱區仍落在列的 8px 內距之內，不與相鄰列重疊。
+   注意：全域 box-sizing:border-box＋nav 1px border → ::after 的包含塊是
+   padding box 28×28（非視覺 30×30），故 inset:-8px 才得到 28+16=44×44
+   （視覺外延伸 8−1=7px/邊）。改回 -7 會只有 42×42、未達 44（#7 審查 MF-1）。 */
+.place-nav::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
 }
 .place-nav:hover { border-color: var(--primary); background: var(--primary-soft); }
 .place-nav svg { display: block; }
