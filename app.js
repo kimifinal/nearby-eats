@@ -336,7 +336,16 @@ function showToast(message) {
 /* --------------------------------------------------------------------------
  * localStorage 持久化
  * ------------------------------------------------------------------------ */
+
+/* #24：儲存寫入抑制旗標——「清除位置與快取」按鈕移除鍵並重新載入後，
+ * location.reload() 只排隊導航；在途的非同步回呼（如 refreshPlaces 完成
+ * → saveState）仍可能在 unload 前執行並把儲存寫回，造成資料在重載後
+ * 「復活」。競態視窗雖是毫秒級、難以重現，但加固成本近零：旗標設定後
+ * saveState 跳過所有寫入。 */
+let storageWriteSuppressed = false;
+
 function saveState() {
+  if (storageWriteSuppressed) return; // #24：清除重載視窗內抑制寫入
   try {
     localStorage.setItem(CONFIG.STORAGE_KEY, JSON.stringify({
       version: CONFIG.STORAGE_VERSION,
@@ -412,8 +421,15 @@ function normalizeSavedState(data) {
   out.theme = data.theme === 'light' || data.theme === 'dark' ? data.theme : null;
 
   // fetchedAt：有限數字且 >= 0 才保留，否則 0——
-  // 0 會讓 #12 的 TTL 檢查必然過期 → 快取無效 → 重抓（安全方向）
-  out.fetchedAt = Number.isFinite(data.fetchedAt) && data.fetchedAt >= 0 ? data.fetchedAt : 0;
+  // 0 會讓 #12 的 TTL 檢查必然過期 → 快取無效 → 重抓（安全方向）。
+  // #24：並 clamp 至不超過當前時刻——Date.now()+1e12 這類
+  // 異常未來時間戳會通過 finite && >= 0 檢查，但 Date.now() - fetchedAt
+  // 為負 → cacheFresh 恆真 → 快取永久「新鮮」、永不觸發刷新。clamp 後
+  // TTL 自 clamp 時刻起算，經 CACHE_TTL_MS（30 分鐘）轉為過期 → 重抓
+  // （安全方向）。
+  out.fetchedAt = Number.isFinite(data.fetchedAt) && data.fetchedAt >= 0
+    ? Math.min(data.fetchedAt, Date.now())
+    : 0;
 
   // placesMeta（#12）：物件且 lat/lon/radius 皆為有限數字 → 只保留這三個欄位；
   // 否則 null → metaMatches 不成立 → 不還原快取清單，由 init 結尾重抓
@@ -917,6 +933,23 @@ function renderAll() {
   renderMap();
 }
 
+/* #25：amenity → 徽章文字（清單列 meta 與結果卡種類徽章共用）。
+ * AMENITY_LABELS 是純物件，直接以 '__proto__'／'constructor' 等鍵
+ * 索引會取到 Object.prototype 的成員（truthy），徽章因此顯示
+ * [object Object] 或函式原始碼。改用 Object.prototype.hasOwnProperty.call
+ * 只認物件自身的鍵——與 normalizeSavedState 對 CATEGORIES 的驗證寫法一致
+ * （Object.hasOwn 亦可，但本檔既有風格如此）。
+ * fallback 行為：非自身鍵時沿用原鏈——非空字串顯示原值（與未對映的
+ * 合法 amenity 相同），空字串／缺少／非字串（含異常物件）顯示『店家』；
+ * '__proto__' 等原型鍵因此只顯示自身文字、不再拖出原型物件。 */
+function amenityLabel(amenity) {
+  if (typeof amenity === 'string' && amenity !== ''
+    && Object.prototype.hasOwnProperty.call(CONFIG.AMENITY_LABELS, amenity)) {
+    return CONFIG.AMENITY_LABELS[amenity];
+  }
+  return (typeof amenity === 'string' && amenity !== '') ? amenity : '店家';
+}
+
 function renderList() {
   const ul = $('#place-list');
   const places = filteredPlaces();
@@ -983,7 +1016,7 @@ function renderList() {
 
     const meta = document.createElement('span');
     meta.className = 'place-meta';
-    const label = CONFIG.AMENITY_LABELS[p.amenity] || p.amenity || '店家';
+    const label = amenityLabel(p.amenity);
     meta.textContent = label + '・' + formatDistance(p.distance);
 
     const nav = document.createElement('a');
@@ -1061,7 +1094,9 @@ function updateSpinButtons() {
   $('#few-hint').hidden = enough || state.loading || !state.location;
 }
 
-/* #9：spin 期間鎖定／解鎖會影響清單的控制項（分類 chips、半徑按鈕、定位、地址表單） */
+/* #9：spin 期間鎖定／解鎖會影響清單的控制項（分類 chips、半徑按鈕、定位、地址表單）
+ * #24：一併鎖定「清除位置與快取」按鈕——spin 期間點清除會 removeItem＋reload，
+ * 捨棄進行中的轉盤狀態 */
 function updateSpinLock() {
   const lock = state.spinning;
   document.querySelectorAll('#radius-row button').forEach((btn) => { btn.disabled = lock; });
@@ -1072,6 +1107,8 @@ function updateSpinLock() {
   if (addrInput) addrInput.disabled = lock;
   const addrBtn = document.querySelector('#addr-form button[type="submit"]');
   if (addrBtn) addrBtn.disabled = lock;
+  const clearBtn = $('#clear-data-btn'); // #24：納入 spin 鎖，spin 結束後還原
+  if (clearBtn) clearBtn.disabled = lock;
 }
 
 /* --------------------------------------------------------------------------
@@ -1360,7 +1397,7 @@ function showResult(place) {
   statusBadge.textContent = isOpen ? '🟢 營業中' : '⚪ 營業時間未知';
   badges.appendChild(statusBadge);
 
-  const typeLabel = CONFIG.AMENITY_LABELS[place.amenity] || place.amenity || '店家';
+  const typeLabel = amenityLabel(place.amenity);
   const typeBadge = document.createElement('span');
   typeBadge.className = 'badge type';
   typeBadge.textContent = '🍽️ ' + typeLabel;
@@ -1554,6 +1591,9 @@ function bindEvents() {
   // 發出任何網路請求；取消則立即返回、零副作用。點擊本身零網路請求。
   $('#clear-data-btn').addEventListener('click', () => {
     if (!window.confirm('清除儲存的位置與快取資料？頁面將重新載入。')) return;
+    // #24：移除鍵並重載前先設抑制旗標——reload 只排隊導航，在途非同步
+    // 回呼可能在 unload 前把儲存寫回、造成資料復活（詳見旗標宣告處）
+    storageWriteSuppressed = true;
     try {
       localStorage.removeItem(CONFIG.STORAGE_KEY);
     } catch (e) { /* 儲存不可用時本來就沒存任何東西，直接重載即可 */ }

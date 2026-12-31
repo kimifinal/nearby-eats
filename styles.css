@@ -16,9 +16,19 @@
   /* #18：主色加深達 WCAG AA——實測對比度：對白卡 5.46、對頁面背景 4.96、
      白字對主色 5.46（原 #e8590c 僅 3.58／3.25／3.58，未達 4.5）；色相維持橘色 */
   --primary: #b8430c;
-  --primary-strong: #d9480f;
+  /* #32：hover 態主色加深達 AA——原 #d9480f 白字僅 4.30（未達 4.5，
+     影響 .btn:hover 與 .map-popup-nav:hover）；H／S 不變、亮度下掃描至
+     #d3460f，白字實測 4.51。此 token 僅作背景使用（兩處 hover），
+     無文字色用途，加深無其他約束。 */
+  --primary-strong: #d3460f;
   --primary-soft: #ffe8cc;
-  --amber: #f59f00;
+  /* #32：琥珀加深達 AA——.btn-spin 漸層（var(--primary)→var(--amber)）
+     採白字，原 #f59f00 端僅 2.13；H／S 不變、亮度下掃描至 #9c6500：
+     該端白字 4.91、漸層全路徑最低 4.91（單調、最壞在琥珀端），且
+     .btn-spin:hover 的 brightness(1.05) 態仍 4.53——兩端與全路徑均達標。
+     連帶影響 .map-marker.winner 提亮環（裝飾、無文字），加深後對淺色
+     地圖底的對比提升（1.94→4.46）。深色模式 --amber 不在本次範圍。 */
+  --amber: #9c6500;
   --success: #2f9e44;
   --danger: #e03131;
   --shadow: 0 2px 10px rgba(122, 74, 20, 0.10);
@@ -319,6 +329,8 @@ h1 {
 
 .btn-spin {
   border: none;
+  /* #32：漸層兩端（var(--primary)→var(--amber)）白字全路徑 ≥4.5，
+     含 :hover brightness(1.05) 態；實測數字見設計代幣區註解 */
   background: linear-gradient(135deg, var(--primary), var(--amber));
   color: #fff;
   font-size: 1.25rem;
@@ -348,6 +360,8 @@ h1 {
   font-family: inherit;
 }
 .btn-ghost:hover { background: var(--primary-soft); }
+/* #24：清除按鈕於 spin 鎖定時的視覺回饋（與 .btn:disabled 一致） */
+.btn-ghost:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .hint {
   color: var(--text-soft);
