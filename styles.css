@@ -43,7 +43,18 @@
      兩主題皆達標（淺 5.460、深 7.563），本次不動。 */
   --on-primary: #ffffff;
   --on-danger: #ffffff;
-  --success: #2f9e44;
+  /* #41：淺色 --success 加深達 AA——原 #2f9e44 唯一使用點為
+     .badge.status-open（.badge 自帶 background: var(--surface)，
+     淺色＝#ffffff），文字實測僅 3.445、未達 4.5。盤點全庫：
+     var(--success) 無其他使用點，亦無圖形用途（WHEEL_PALETTE 為硬編碼；
+     地圖 marker 走 --primary／--surface／--amber token、不走 --success——
+     皆不受此 token 影響），故採做法 (a)：直接加深 token
+     （SSOT 最簡，不需 --success-text 變體）。H＝131°、S＝54% 維持不變，
+     L 由 40.2 下掃描取全約束通過中最亮值 #28873a（L＝34.3）：
+     對 #ffffff 實測 4.548 ≥ 4.5；
+     邊框為同配對，亦達圖形類 3:1 要求。深色態 #51cf66 對 #241b15
+     實測 8.423 已達標，本次不動。 */
+  --success: #28873a;
   --danger: #e03131;
   --shadow: 0 2px 10px rgba(122, 74, 20, 0.10);
   --shadow-lg: 0 8px 28px rgba(122, 74, 20, 0.16);
