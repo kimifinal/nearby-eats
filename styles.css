@@ -11,7 +11,13 @@
   --surface: #ffffff;
   --surface-2: #fdf6ec;
   --text: #3a2a1a;
-  --text-soft: #8a7358;
+  /* #39：淺色 --text-soft 加深達 AA——原 #8a7358 實測各底色：body 漸層最壞合成底
+     --bg-accent 僅 3.699、結果卡漸層起端 --primary-soft 3.780、--bg 4.081、
+     --surface-2 4.187、--surface 4.493（距 4.5 差 0.007）；H／S 不變（H≈33°、S≈22%），
+     L 下掃描取全配對通過中最亮值 #7a664e，實測：--bg-accent 4.505、
+     --primary-soft 4.603、--bg 4.970、--surface-2 5.099、--surface 5.471，全數 ≥4.5；
+     與 --text #3a2a1a 仍維持 2.5：1 的層級差距（原 3.1：1） */
+  --text-soft: #7a664e;
   --border: #ead9c2;
   /* #18：主色加深達 WCAG AA——實測對比度：對白卡 5.46、對頁面背景 4.96、
      白字對主色 5.46（原 #e8590c 僅 3.58／3.25／3.58，未達 4.5）；色相維持橘色 */
@@ -29,6 +35,14 @@
      連帶影響 .map-marker.winner 提亮環（裝飾、無文字），加深後對淺色
      地圖底的對比提升（1.94→4.46）。深色模式 --amber 不在本次範圍。 */
   --amber: #9c6500;
+  /* #37：「亮底深字」對比Token——淺色模式下 .btn／.chip.active／.btn-spin／
+     .result-nav:hover 的白字與 .btn-retry:hover 的白字對紅底本就達標
+     （5.460／5.460／4.912／5.460／4.513），故淺色維持 #ffffff；
+     深色模式這些亮底改採深字 #191210（實測見深色區註解）。
+     .map-popup-nav／.map-marker 現行以 var(--surface) 當字色，
+     兩主題皆達標（淺 5.460、深 7.563），本次不動。 */
+  --on-primary: #ffffff;
+  --on-danger: #ffffff;
   --success: #2f9e44;
   --danger: #e03131;
   --shadow: 0 2px 10px rgba(122, 74, 20, 0.10);
@@ -43,12 +57,26 @@ html[data-theme="dark"] {
   --surface: #241b15;
   --surface-2: #2c211a;
   --text: #f3e9dc;
+  /* #37 盤點：深色 --text-soft #b3a08c 屬純文字用途，實測全部達標
+     （--surface 6.699、--surface-2 6.214、--bg-accent 6.752、--bg 7.332、
+     --primary-soft 漸層起端 5.398），本次維持原值不改。 */
   --text-soft: #b3a08c;
   --border: #3d2e23;
   --primary: #ff922b;
   --primary-strong: #ffa94d;
   --primary-soft: #3d2a17;
   --amber: #fcc419;
+  /* #37：深色「亮底深字」——白字對亮底全數未達 AA（實測：--primary 2.234、
+     --primary-strong 1.903、--amber 1.609、--danger 2.775；.btn-spin 漸層
+     全路徑最低 1.609、:hover brightness(1.05) 模擬再降至 1.490）。
+     修法採「亮底維持鮮亮＋改深字」：深字 #191210（＝--bg）實測
+     --primary 8.278、--primary-strong 9.719、--amber 11.494、--danger 6.665，
+     漸層全路徑最低 8.278、hover 態（filter 作用於整個元素，文字與底色
+     通道皆 ×1.05）最低 8.598，全數 ≥4.5 且保留強調色鮮明度。
+     不採「加深深色 --primary」：那會同時削弱 --primary 作為深色頁面上
+     文字／圖形色（.btn-ghost、.count、.badge.type 現行 7.563）的可見性。 */
+  --on-primary: #191210;
+  --on-danger: #191210;
   --success: #51cf66;
   --danger: #ff6b6b;
   --shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
@@ -68,6 +96,9 @@ html[data-theme="dark"] {
     --primary-strong: #ffa94d;
     --primary-soft: #3d2a17;
     --amber: #fcc419;
+    /* #37：與 data-theme="dark" 區同步——亮底深字（實測見該區註解） */
+    --on-primary: #191210;
+    --on-danger: #191210;
     --success: #51cf66;
     --danger: #ff6b6b;
     --shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
@@ -174,7 +205,9 @@ h1 {
 .btn {
   border: 1px solid var(--primary);
   background: var(--primary);
-  color: #fff;
+  /* #37：字色改經 --on-primary——淺色＝白字（5.460 不變）、
+     深色＝深字 #191210（白字原僅 2.234，未達 AA） */
+  color: var(--on-primary);
   border-radius: var(--radius-sm);
   padding: 10px 16px;
   font-size: 0.95rem;
@@ -205,6 +238,12 @@ h1 {
   color: var(--text);
   font-size: 0.95rem;
   font-family: inherit;
+}
+/* #37 MF-1：placeholder 顯式走 --text-soft——UA 預設灰 #757575 不經 token，
+   深色 on --surface-2＝3.402、淺色＝4.294 皆未達 AA（Reviewer 像素級查證）；
+   改後：深 #b3a08c＝6.214、淺 #7a664e＝5.099，雙主題一次達標 */
+#addr-input::placeholder {
+  color: var(--text-soft);
 }
 .addr-form input:focus {
   outline: 2px solid var(--primary);
@@ -265,7 +304,8 @@ h1 {
 .chip.active {
   background: var(--primary);
   border-color: var(--primary);
-  color: #fff;
+  /* #37：同 .btn——深色模式白字對 --primary 僅 2.234，改經 --on-primary */
+  color: var(--on-primary);
   font-weight: 700;
   box-shadow: var(--shadow);
 }
@@ -330,9 +370,11 @@ h1 {
 .btn-spin {
   border: none;
   /* #32：漸層兩端（var(--primary)→var(--amber)）白字全路徑 ≥4.5，
-     含 :hover brightness(1.05) 態；實測數字見設計代幣區註解 */
+     含 :hover brightness(1.05) 態；實測數字見設計代幣區註解。
+     #37：字色改經 --on-primary——深色模式白字對漸層僅 1.609～2.234，
+     深字 #191210 全路徑最低 8.278、hover 態（文字與底色皆 ×1.05）最低 8.598 */
   background: linear-gradient(135deg, var(--primary), var(--amber));
-  color: #fff;
+  color: var(--on-primary);
   font-size: 1.25rem;
   font-weight: 800;
   letter-spacing: 0.08em;
@@ -435,7 +477,7 @@ h1 {
   text-decoration: none;
   transition: background 0.15s ease, color 0.15s ease;
 }
-.result-nav:hover { background: var(--primary); color: #fff; }
+.result-nav:hover { background: var(--primary); color: var(--on-primary); }
 .result-nav svg { flex: none; }
 
 /* ---------- 狀態列 / 載入 ---------- */
@@ -497,7 +539,9 @@ h1 {
   cursor: pointer;
   font-family: inherit;
 }
-.btn-retry:hover { background: var(--danger); color: #fff; }
+/* #37：hover 白字對深色 --danger #ff6b6b 僅 2.775，字色改經 --on-danger
+   （淺色＝白字 4.513 不變、深色＝深字 #191210 實測 6.665） */
+.btn-retry:hover { background: var(--danger); color: var(--on-danger); }
 
 /* ---------- 清單 ---------- */
 .list-panel h2 {
