@@ -86,6 +86,9 @@
           </div>
 
           <div id="status" class="status" role="status"></div>
+          <!-- #29：取消在飛抓取——僅載入中可見（renderStatus 依 state.loading 切換 hidden）；
+               觸控熱區 ≥44×44px 由 .btn-cancel 的 padding 達成（#7 教訓） -->
+          <button id="cancel-fetch-btn" class="btn-cancel" type="button" aria-label="取消目前的美食資料抓取" hidden>取消</button>
         </section>
 
         <!-- ===== 清單 ===== -->

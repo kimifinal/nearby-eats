@@ -320,6 +320,24 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/* #29：可中斷的等待——僅供重試退避使用：外部 signal 在等待期間 abort 時
+ * 立即醒來，交給 fetchOverpassWithRetry 的回合頂端檢查與主迴圈取消檢查
+ * 接手結束，避免取消後 loading 狀態還卡滿整個退避時長（最長 8 秒）。
+ * 沒有 signal 時（單元測試沙盒、任何不帶 signal 的呼叫）行為與 sleep 相同。 */
+function sleepUnlessAborted(ms, signal) {
+  if (!signal) return sleep(ms);
+  return new Promise((resolve) => {
+    if (signal.aborted) { resolve(); return; }
+    let timer = null;
+    const onAbort = () => { if (timer !== null) clearTimeout(timer); resolve(); };
+    timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort);
+  });
+}
+
 function prefersReducedMotion() {
   return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
@@ -485,9 +503,20 @@ function buildOverpassQuery(radius, lat, lon) {
     .replace(/\{LON\}/g, lon.toFixed(6));
 }
 
-async function fetchOverpassOnce(endpoint, query) {
+/* #29：第三個選擇參數 externalSignal——外部取消訊號（refreshPlaces 每回合
+ * 建立、取消按鈕 abort 它）。本函式將其中繼給內部 controller：外部 signal
+ * abort 時同步 abort 內部 controller，使在飛的 fetch 立即拒絕。內部逾時邏輯
+ * 原封不動（OVERPASS_TIMEOUT_MS），兩個 abort 來源共用同一個 fetch signal。
+ * 不帶此參數時（既有單元測試）行為與舊版完全相同。 */
+async function fetchOverpassOnce(endpoint, query, externalSignal) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CONFIG.OVERPASS_TIMEOUT_MS);
+  // #29：外部取消中繼——進入時若已 abort 則直接中止（連請求都不發）
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) onExternalAbort();
+    else externalSignal.addEventListener('abort', onExternalAbort);
+  }
   try {
     const resp = await fetch(endpoint, {
       method: 'POST',
@@ -523,6 +552,8 @@ async function fetchOverpassOnce(endpoint, query) {
     return json;
   } finally {
     clearTimeout(timer);
+    // #29：移除外部取消的中繼回呼，避免長生命週期的 signal 上掛著死回呼
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -535,15 +566,26 @@ async function fetchOverpassOnce(endpoint, query) {
  *   OVERPASS_RETRY_AFTER_CAP_MS（異常大的標頭值取帽值）；無標頭時退回基值；
  * - 其他錯誤（5xx／網路／逾時／remark）：指數退避——第 n 次失敗後等
  *   OVERPASS_RETRY_DELAY_MS * 2^n 毫秒——MAX_ATTEMPTS=3 下實際等待 4s → 8s，最後一輪不再等待。
+ * #29：第二個選擇參數 externalSignal——外部取消訊號（透傳給 fetchOverpassOnce
+ * 中繼、並讓退避等待可中斷）。使用者取消造成的 abort 立即重新丟出：不重試、
+ * 不換端點、不睡眠——與逾時／5xx 區分的方式是 externalSignal.aborted：逾時只
+ * abort 內部 controller，外部 signal 不受影響，仍走原重試分類。不帶 signal 時
+ * （既有單元測試）行為與舊版完全相同。
  */
-async function fetchOverpassWithRetry(query) {
+async function fetchOverpassWithRetry(query, externalSignal) {
   let lastError = null;
   for (let attempt = 0; attempt < CONFIG.OVERPASS_MAX_ATTEMPTS; attempt++) {
+    // #29：使用者已取消（例如退避睡眠期間被取消）→ 不展開新的嘗試，直接失敗
+    if (externalSignal && externalSignal.aborted) {
+      throw lastError || new Error('Overpass 抓取已取消');
+    }
     const endpoint = CONFIG.OVERPASS_ENDPOINTS[attempt % CONFIG.OVERPASS_ENDPOINTS.length];
     try {
-      return await fetchOverpassOnce(endpoint, query);
+      return await fetchOverpassOnce(endpoint, query, externalSignal);
     } catch (err) {
       lastError = err;
+      // #29：使用者取消造成的 abort → 立即重新丟出：不重試、不換端點、不睡眠
+      if (externalSignal && externalSignal.aborted) throw err;
       const status = (err && typeof err.status === 'number') ? err.status : null;
       // 4xx（除 429）→ 立即失敗：此類錯誤來自請求本身，重試或換端點都無效
       if (status !== null && status >= 400 && status < 500 && status !== 429) {
@@ -559,7 +601,9 @@ async function fetchOverpassWithRetry(query) {
         } else {
           delayMs = CONFIG.OVERPASS_RETRY_DELAY_MS * Math.pow(2, attempt);
         }
-        await sleep(delayMs);
+        // #29：退避等待改走可中斷版本——取消時立即醒來結束重試迴圈，
+        // 不讓 loading 狀態卡滿退避時長；無 signal 時與 sleep 相同
+        await sleepUnlessAborted(delayMs, externalSignal);
       }
     }
   }
@@ -642,6 +686,12 @@ async function geocodeAddress(address) {
 let refreshPending = false;   // #11：已排隊等待的刷新（目前回合結束後再抓）
 let placesMeta = null;        // #12：抓取時的位置／半徑快照（快取驗證用）
 let spinDeferredApply = null; // #9：spin 期間延後套用的抓取結果（{ json, req }）
+/* #29：抓取取消——activeRefreshController 是當前抓取回合的外部 AbortController，
+ * 取消按鈕 abort 它即可中斷在飛請求；fetchCancelledByUser 是「使用者主動取消」
+ * 旗標（區別於逾時／伺服器錯誤——那兩類仍走重試與 error 顯示）。每回合開始時
+ * 重置為 false，回合結束（無論完成／失敗／取消）後由回呼尾端清理。 */
+let activeRefreshController = null;
+let fetchCancelledByUser = false;
 
 function paramsMatch(req) {
   return Boolean(state.location)
@@ -674,15 +724,25 @@ async function refreshPlaces() {
   state.loading = true;
   state.error = null;
   state.winnerId = '';
+  // #29：新回合開始——重置取消旗標、建立本回合的外部 AbortController
+  // （取消按鈕 abort 它即可中斷在飛請求；signal 透傳給 fetchOverpassWithRetry）
+  fetchCancelledByUser = false;
+  activeRefreshController = new AbortController();
   hideResult();
   renderAll();
 
   do {
     refreshPending = false;
+    // #29：每輪頂端檢查取消——覆蓋所有 continue 路徑（params 不符／spin 延後）
+    // 與「回合期間被排隊新刷新」的情況；取消後不展開新回合、不自動補抓
+    if (fetchCancelledByUser) break;
     // #11：本輪 params 快照；套用前比對——state 已變就跳過本輪
     const req = { lat: state.location.lat, lon: state.location.lon, radius: state.radius };
     try {
-      const json = await fetchOverpassWithRetry(buildOverpassQuery(req.radius, req.lat, req.lon));
+      const json = await fetchOverpassWithRetry(buildOverpassQuery(req.radius, req.lat, req.lon), activeRefreshController.signal);
+      // #29：抓取結果返回前被取消（abort 已觸發、本輪 promise 恰好先 resolve）
+      // ——不套用結果，保留舊清單；防禦性檢查，正常時序下取消會使 fetch 拒絕
+      if (fetchCancelledByUser) break;
       if (!paramsMatch(req)) continue; // state 已變：不套用，迴圈以最新 params 再抓
       if (state.spinning) {
         // #9：spin 期間完成的抓取——延後套用，維持轉盤幾何穩定到 spin 結束
@@ -691,16 +751,33 @@ async function refreshPlaces() {
       }
       applyFetched(req, json);
     } catch (err) {
+      // #29：使用者取消不是錯誤——跳過 state.error 寫入（舊清單保留、不顯示錯誤）
       // #11：state 已變則不寫 error（下一輪會重抓）
-      if (paramsMatch(req)) {
+      if (!fetchCancelledByUser && paramsMatch(req)) {
         state.error = (err && err.message) ? err.message : '連線失敗';
       }
     }
   } while (refreshPending);
 
+  // #29：回合結束——清理取消狀態（按鈕可見性由下方 renderAll→renderStatus 切換）
+  fetchCancelledByUser = false;
+  activeRefreshController = null;
   state.loading = false;
   renderAll();
   saveState();
+}
+
+/* #29：取消在飛抓取——按鈕僅在 state.loading 時可見（renderStatus 切換 hidden），
+ * 此處的守衛是雙重保險。順序：設旗標→abort 在飛請求→清 #11 排隊→清 #9 延後結果。
+ * abort 後 fetchOverpassWithRetry 立即重新丟出（不重試、不換端點、不睡眠），
+ * refreshPlaces 的 catch 因旗標跳過 state.error 寫入、do/while 由頂端檢查結束，
+ * 尾端回到 idle：state.places 未動（舊清單與快取保留）、saveState 寫回同資料。 */
+function cancelFetch() {
+  if (!state.loading) return;
+  fetchCancelledByUser = true;
+  if (activeRefreshController) activeRefreshController.abort();
+  refreshPending = false;    // #11：取消後不再自動補抓排隊回合
+  spinDeferredApply = null;  // #9：防禦性清理——丟棄 spin 期間延後套用的結果
 }
 
 /* --------------------------------------------------------------------------
@@ -1045,6 +1122,12 @@ function renderStatus() {
   const el = $('#status');
   el.textContent = '';
   el.classList.toggle('error', Boolean(state.error) && !state.loading);
+
+  // #29：取消按鈕可見性＝state.loading 的純函數——在函式開頭統一切換，
+  // 覆蓋下方所有分支（尚未設定位置／載入中／錯誤／一般狀態列），
+  // 取消回到 idle 或載入完成時自動隱藏；hidden 屬性由 CSS UA 樣式生效
+  const cancelBtn = $('#cancel-fetch-btn');
+  if (cancelBtn) cancelBtn.hidden = !state.loading;
 
   if (!state.location) {
     const text = document.createElement('span');
@@ -1558,6 +1641,9 @@ function bindEvents() {
   // 轉盤
   $('#spin-btn').addEventListener('click', spinWheel);
   $('#respin-btn').addEventListener('click', spinWheel);
+
+  // #29：取消在飛抓取——僅 state.loading 時作用（函式內守衛＋按鈕平時 hidden）
+  $('#cancel-fetch-btn').addEventListener('click', cancelFetch);
 
   // 地圖收合／展開（#5）：lazy-load——首次展開才建立地圖實例與載入 tiles
   $('#map-toggle').addEventListener('click', toggleMap);
