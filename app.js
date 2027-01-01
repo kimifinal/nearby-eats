@@ -30,10 +30,13 @@ function readStorageKeyFromMeta() {
 
 const CONFIG = {
   // 隱私說明：本程式不含任何硬編碼座標；位置只在執行期由瀏覽器定位或 Nominatim 取得。
-  // Overpass 端點：第一個為主要，其後為備援（重試時輪流使用）
+  // Overpass 端點：第一個為主要，其後為備援（重試時輪流使用）。
+  // #54：結構化為 { id, url }——id 是端點識別碼（除錯與未來逐端點策略的
+  // 掛載點）；新增 instance 只需在陣列附加一項，重試輪替與 0 元素交叉驗證
+  // 都以陣列索引運算，無需改動其他邏輯。
   OVERPASS_ENDPOINTS: [
-    'https://overpass.kumi.systems/api/interpreter',
-    'https://overpass-api.de/api/interpreter',
+    { id: 'kumi', url: 'https://overpass.kumi.systems/api/interpreter' },
+    { id: 'osm-de', url: 'https://overpass-api.de/api/interpreter' },
   ],
   OVERPASS_TIMEOUT_MS: 55000,    // 單次請求 AbortController 逾時
   OVERPASS_MAX_ATTEMPTS: 3,      // 總共最多嘗試 3 次（含主要端點）
@@ -48,7 +51,6 @@ const CONFIG = {
 
   STORAGE_KEY: readStorageKeyFromMeta(), // #20：鍵名單一來源，見上方 readStorageKeyFromMeta
   STORAGE_VERSION: 1,
-  CACHE_TTL_MS: 30 * 60 * 1000, // #12：快取有效時長——超過則不還原清單，直接重新抓取
 
   // #43：OSM 資料新鮮度——舊資料徽章門檻與「在 OSM 修正」連結。
   // 徽章僅提示「資料可能過時、建議確認」，不暗示店家歇業；門檻以年為單位，
@@ -147,6 +149,9 @@ const state = {
   places: [],             // 全部據點（已濾除無名、已算距離、依距離排序）
   fetchedAt: 0,           // 最近一次成功抓取時間（ms）
   fromCache: false,       // 目前清單是否來自 localStorage 快取
+  // #54：stale-while-revalidate——過期快取仍還原顯示，背景重抓；重抓失敗且
+  // 有清單可顯示時，改以非阻斷「資料可能非最新」提示取代硬錯誤（見 renderStatus）
+  staleNotice: false,     // 是否顯示「資料可能非最新」提示（重抓失敗且仍有清單）
   loading: false,
   error: null,            // 最近一次抓取錯誤（字串）
   spinning: false,
@@ -504,13 +509,12 @@ function normalizeSavedState(data) {
   // theme：只接受 'light'／'dark'，否則 null（跟隨系統，與初始態相同）
   out.theme = data.theme === 'light' || data.theme === 'dark' ? data.theme : null;
 
-  // fetchedAt：有限數字且 >= 0 才保留，否則 0——
-  // 0 會讓 #12 的 TTL 檢查必然過期 → 快取無效 → 重抓（安全方向）。
-  // #24：並 clamp 至不超過當前時刻——Date.now()+1e12 這類
-  // 異常未來時間戳會通過 finite && >= 0 檢查，但 Date.now() - fetchedAt
-  // 為負 → cacheFresh 恆真 → 快取永久「新鮮」、永不觸發刷新。clamp 後
-  // TTL 自 clamp 時刻起算，經 CACHE_TTL_MS（30 分鐘）轉為過期 → 重抓
-  // （安全方向）。
+  // fetchedAt：有限數字且 >= 0 才保留，否則 0——0 為 falsy，狀態列的
+  // 「更新於」時間自動省略（安全方向：寧可不顯示，不顯示錯誤時間）。
+  // #24：並 clamp 至不超過當前時刻——Date.now()+1e12 這類異常未來時間戳
+  // 會通過 finite && >= 0 檢查，導致「更新於」顯示未來時間；clamp 後至多
+  // 顯示當前時刻（安全方向）。#54 注：fetchedAt 不再參與還原與否的判定
+  // （過期快取也還原），此欄位現在只服務於「更新於」顯示與 saveState 往返。
   out.fetchedAt = Number.isFinite(data.fetchedAt) && data.fetchedAt >= 0
     ? Math.min(data.fetchedAt, Date.now())
     : 0;
@@ -637,17 +641,50 @@ async function fetchOverpassOnce(endpoint, query, externalSignal) {
  * 不換端點、不睡眠——與逾時／5xx 區分的方式是 externalSignal.aborted：逾時只
  * abort 內部 controller，外部 signal 不受影響，仍走原重試分類。不帶 signal 時
  * （既有單元測試）行為與舊版完全相同。
+ * #54（0 元素交叉驗證）：限流／過載的端點可能回 200＋空 elements 而非錯誤
+ * （「端點 Degraded」），單憑一次 0 元素就結論「附近沒有資料」會誤判、
+ * 誤斷後備鏈，甚至以「沒有資料」覆寫使用者的舊清單。因此：回合首個回應
+ * （主要端點）為 0 元素、且尚可交叉驗證（多端點設定、還有後續嘗試）時，
+ * 先不結論、不退避等待，繼續下一輪請其他端點表態——其他端點回傳資料 →
+ * 以資料為準（首個端點視為 Degraded）；其他端點也回 0 元素 → 不同端點
+ * 一致的空白，才結論「附近真的沒有資料」（legitimately 0 家）；其他端點
+ * 失敗、而首個端點再次 0 元素 → 空白始終未經證實，不採信，迴圈尾端丟錯
+ * 交給優雅降級處理（有舊清單→非阻斷提示、無→白話錯誤）。attempt ≥1 的
+ * 0 元素回應依 #14 既有語意直接回傳（既有測試釘住：failover 後的空回應
+ * 即為本回合答案）；單一級端點或無後續嘗試時無從交叉驗證，直接回傳
+ * （維持舊行為）。
  */
 async function fetchOverpassWithRetry(query, externalSignal) {
   let lastError = null;
+  // #54：「未經證實的 0 元素」來源端點索引（-1＝無此記錄）——見函式上方註解
+  let unverifiedEmptyFrom = -1;
+  const endpointCount = CONFIG.OVERPASS_ENDPOINTS.length;
   for (let attempt = 0; attempt < CONFIG.OVERPASS_MAX_ATTEMPTS; attempt++) {
     // #29：使用者已取消（例如退避睡眠期間被取消）→ 不展開新的嘗試，直接失敗
     if (externalSignal && externalSignal.aborted) {
       throw lastError || new Error('Overpass 抓取已取消');
     }
-    const endpoint = CONFIG.OVERPASS_ENDPOINTS[attempt % CONFIG.OVERPASS_ENDPOINTS.length];
+    const endpoint = CONFIG.OVERPASS_ENDPOINTS[attempt % endpointCount];
     try {
-      return await fetchOverpassOnce(endpoint, query, externalSignal);
+      const json = await fetchOverpassOnce(endpoint.url, query, externalSignal);
+      // #54：0 元素交叉驗證（詳見函式上方註解）——fetchOverpassOnce 已確保
+      // elements 為陣列，此處只判斷長度
+      if (Array.isArray(json.elements) && json.elements.length === 0) {
+        if (unverifiedEmptyFrom === -1) {
+          // 尚無記錄：首個回應且可交叉驗證 → 先不結論，記下來源端點，
+          // 換端點續審（驗證輪不退避等待——換端點驗證不是錯誤重試）
+          if (attempt === 0 && endpointCount > 1 && CONFIG.OVERPASS_MAX_ATTEMPTS > 1) {
+            unverifiedEmptyFrom = attempt % endpointCount;
+            continue;
+          }
+          return json;
+        }
+        if ((attempt % endpointCount) !== unverifiedEmptyFrom) {
+          return json; // 不同端點也回 0 元素 → 一致的空白，結論「真的沒有資料」
+        }
+        continue; // 同一端點再次 0 元素 → 仍未經證實，不結論（尾端丟錯）
+      }
+      return json;
     } catch (err) {
       lastError = err;
       // #29：使用者取消造成的 abort → 立即重新丟出：不重試、不換端點、不睡眠
@@ -673,6 +710,9 @@ async function fetchOverpassWithRetry(query, externalSignal) {
       }
     }
   }
+  // #54：迴圈結束仍未回傳——剩餘嘗試全部失敗，或首個 0 元素始終未經其他
+  // 端點證實（不採信）→ 丟出最後錯誤；呼叫端據此走優雅降級（有舊清單→
+  // 非阻斷提示、無→白話錯誤），絕不以「沒有資料」覆寫舊清單
   throw lastError || new Error('Overpass 連線失敗');
 }
 
@@ -776,7 +816,19 @@ function applyFetched(req, json) {
   state.places = parsePlaces(json, { lat: req.lat, lon: req.lon });
   state.fetchedAt = Date.now();
   state.fromCache = false;
+  // #54：成功抓到新資料——清除「資料可能非最新」提示（stale-while-revalidate 完成）
+  state.staleNotice = false;
   placesMeta = { lat: req.lat, lon: req.lon, radius: req.radius };
+}
+
+/* #54：抓取失敗時的使用者訊息——把底層錯誤（裸狀態碼如 "HTTP 504"、
+ * "Failed to fetch"、remark 文字等）映射為白話提示。所有 Overpass 抓取
+ * 失敗（限流、過載、逾時、離線）對使用者而言都是同一件事：資料來源
+ * 暫時不能用、稍後再試——狀態列保留「重試」按鈕供使用者自行重試。
+ * err 參數保留給未來依 err.status 細分（如 429 另報「尖峰限流」）。 */
+const OVERPASS_UNAVAILABLE_MESSAGE = '地圖資料來源（Overpass）暫時無法使用，請稍後再試';
+function describeFetchError(err) {
+  return OVERPASS_UNAVAILABLE_MESSAGE;
 }
 
 async function refreshPlaces() {
@@ -789,11 +841,14 @@ async function refreshPlaces() {
     // 尚未設定位置：不抓取任何資料，顯示設定提示
     state.places = [];
     state.error = null;
+    state.staleNotice = false; // #54：無位置即無清單，提示一併清除
     renderAll();
     return;
   }
   state.loading = true;
   state.error = null;
+  // #54：此處不清除 staleNotice——取消（#29）時提示應隨舊清單保留；
+  // 清除點只有兩處：applyFetched（重抓成功）與無位置分支（清單已清空）
   state.winnerId = '';
   // #29：新回合開始——重置取消旗標、建立本回合的外部 AbortController
   // （取消按鈕 abort 它即可中斷在飛請求；signal 透傳給 fetchOverpassWithRetry）
@@ -825,7 +880,16 @@ async function refreshPlaces() {
       // #29：使用者取消不是錯誤——跳過 state.error 寫入（舊清單保留、不顯示錯誤）
       // #11：state 已變則不寫 error（下一輪會重抓）
       if (!fetchCancelledByUser && paramsMatch(req)) {
-        state.error = (err && err.message) ? err.message : '連線失敗';
+        // #54：優雅降級（stale-while-revalidate）——仍有清單可顯示時
+        // （init 還原的過期快取、或本工作階段先前成功抓取的資料），
+        // 不寫硬錯誤，改設 staleNotice 由 renderStatus 顯示非阻斷提示
+        // （清單、轉盤、搜尋全部維持可用）；完全沒有清單時
+        // （無快取且首次抓取失敗）才寫入白話錯誤訊息（describeFetchError）
+        if (state.places.length > 0) {
+          state.staleNotice = true;
+        } else {
+          state.error = describeFetchError(err);
+        }
       }
     }
   } while (refreshPending);
@@ -1223,6 +1287,11 @@ function renderStatus() {
   const el = $('#status');
   el.textContent = '';
   el.classList.toggle('error', Boolean(state.error) && !state.loading);
+  // #54：降級提示樣式（琥珀色）——抓取失敗但仍有清單可顯示時，
+  // 狀態列從「硬錯誤」轉為「非阻斷提示」，清單與轉盤維持可用；
+  // 條件與下方 staleNotice 分支一致（staleNotice 僅在 places 非空時寫入，
+  // 此處再守一次，防禦不變量被破壞的情況）
+  el.classList.toggle('stale', Boolean(state.staleNotice) && !state.loading && state.places.length > 0);
 
   // #29：取消按鈕可見性＝state.loading 的純函數——在函式開頭統一切換，
   // 覆蓋下方所有分支（尚未設定位置／載入中／錯誤／一般狀態列），
@@ -1248,8 +1317,27 @@ function renderStatus() {
   }
 
   if (state.error) {
+    // #54：state.error 已是白話訊息（describeFetchError），不再包「無法取得
+    // 資料（…）」外殼——避免「無法取得資料（地圖資料來源（Overpass）暫時
+    // 無法使用，請稍後再試）」的巢狀括號贅語；重試按鈕保留
     const text = document.createElement('span');
-    text.textContent = '😢 無法取得資料（' + state.error + '）。';
+    text.textContent = '😢 ' + state.error;
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'btn-retry';
+    retry.textContent = '重試';
+    retry.addEventListener('click', refreshPlaces);
+    el.appendChild(text);
+    el.appendChild(retry);
+    return;
+  }
+
+  // #54：優雅降級提示（stale-while-revalidate）——抓取失敗但仍有清單
+  // （過期快取或本工作階段先前成功抓取的資料）：顯示非阻斷提示＋重試按鈕，
+  // 清單、轉盤、搜尋全部維持可用，不再以硬錯誤＋空清單收場
+  if (state.staleNotice && !state.loading && state.places.length > 0) {
+    const text = document.createElement('span');
+    text.textContent = '⚠️ 資料可能非最新（Overpass 暫時無法使用）';
     const retry = document.createElement('button');
     retry.type = 'button';
     retry.className = 'btn-retry';
@@ -1861,19 +1949,20 @@ function init() {
       state.theme = saved.theme;
       document.documentElement.setAttribute('data-theme', saved.theme);
     }
-    // #12：只有在已設定位置、且快取的 placesMeta 與目前位置／半徑相符、
-    // 且未超過 CACHE_TTL_MS 時才沿用快取清單；否則跳過 places 還原
-    // （location／radius／category／theme 照常還原），init 結尾的
-    // refreshPlaces() 會於背景重新抓取
+    // #12/#54：stale-while-revalidate——已設定位置、且快取的 placesMeta 與
+    // 目前位置／半徑相符就還原顯示快取清單；#54 拿掉 CACHE_TTL_MS 的新鮮度
+    // 門檻（過期快取也先還原），init 結尾的 refreshPlaces() 一律於背景重抓：
+    // 成功即換上新資料，失敗則保留舊清單、由 renderStatus 顯示「資料可能
+    // 非最新」非阻斷提示（不再以硬錯誤＋空清單收場）。placesMeta 不符
+    // （位置／半徑已變）時仍不還原——把別處的清單當「附近」顯示會誤導；
+    // location／radius／category／theme 照常還原。
     const cacheMeta = saved.placesMeta;
     const metaMatches = Boolean(cacheMeta)
       && Boolean(state.location)
       && cacheMeta.lat === state.location.lat
       && cacheMeta.lon === state.location.lon
       && cacheMeta.radius === state.radius;
-    const cacheFresh = typeof saved.fetchedAt === 'number'
-      && Date.now() - saved.fetchedAt <= CONFIG.CACHE_TTL_MS;
-    if (state.location && metaMatches && cacheFresh && Array.isArray(saved.places) && saved.places.length > 0) {
+    if (state.location && metaMatches && Array.isArray(saved.places) && saved.places.length > 0) {
       // #7-3：驗證快取座標為有限數字；並依「現在」重算營業狀態
       // （快取可能過期——例如儲存時是公休、現在已開店）
       const now = new Date();

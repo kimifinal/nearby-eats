@@ -533,6 +533,12 @@ h1 {
 
 .status.error { color: var(--danger); }
 
+/* #54：降級提示（stale-while-revalidate）——抓取失敗但仍有清單可顯示時，
+   狀態列改用琥珀色警示而非紅色硬錯誤：「資料可能非最新」是提醒、不是失敗。
+   對比實測（status 位於 .panel 內、底色為 --surface）：淺色 --amber #9c6500
+   對 #ffffff 為 4.912、深色 --amber #fcc419 對 #241b15 為 10.501，皆達 AA。 */
+.status.stale { color: var(--amber); }
+
 /* #29：取消抓取按鈕——僅 state.loading 時可見（renderStatus 切換 hidden）。
    觸控熱區 ≥44×44px（iOS HIG，#7 教訓）：以 padding 直接撐大視覺與熱區
    （min-height:44px＋上下 padding 11px＋行高，實測盒模型 ≥44×44），
