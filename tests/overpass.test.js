@@ -172,11 +172,12 @@ test('網路錯誤（fetch 拋錯）→ 指數退避 [4000, 8000]', async () => 
  * 查詢模板（#14 AC-2、AC-4）
  * ------------------------------------------------------------------------ */
 
-test('查詢模板含 relation 行與 out center 500（且無 out center 200）', () => {
+test('查詢模板含 relation 行與 out meta center 500（且無 out center 200）', () => {
   const app = loadApp(async () => makeResponse(200, OK_BODY));
   const q = app.buildOverpassQuery(800, BASE_A, BASE_K);
   assert.ok(q.includes('relation["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:800,'));
-  assert.ok(q.endsWith('out center 500;'));
+  // #43：查詢尾端由 out center 500 改為 out meta center 500（meta 帶回每個元素的 timestamp，供舊資料徽章使用）
+  assert.ok(q.endsWith('out meta center 500;'));
   assert.ok(!q.includes('out center 200'));
   // 殘留佔位符斷言：字串 replace 只換第一處的回歸由此攔下（main 的查詢損壞正是此類）
   assert.ok(!q.includes('{RADIUS}') && !q.includes('{LAT}') && !q.includes('{LON}'), '查詢不得殘留佔位符');

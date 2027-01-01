@@ -50,6 +50,14 @@ const CONFIG = {
   STORAGE_VERSION: 1,
   CACHE_TTL_MS: 30 * 60 * 1000, // #12：快取有效時長——超過則不還原清單，直接重新抓取
 
+  // #43：OSM 資料新鮮度——舊資料徽章門檻與「在 OSM 修正」連結。
+  // 徽章僅提示「資料可能過時、建議確認」，不暗示店家歇業；門檻以年為單位，
+  // 換算成毫秒後與「現在」比較（見 isDataStale）。
+  STALE_DATA_YEARS: 3, // 最後編輯距今 ≥3 年 → 顯示「資料較舊，建議確認」徽章
+  // 「在 OSM 修正」連結基底：純 client 端組合 place.id（形如 node/12345），
+  // 不經任何 Overpass 請求；用 id 而非座標，避免連結外洩使用者位置（隱私）。
+  OSM_EDIT_URL_BASE: 'https://www.openstreetmap.org/',
+
   DEFAULT_RADIUS: 800,
   RADII: [500, 800, 1200, 1500],
 
@@ -79,13 +87,29 @@ const CONFIG = {
  * - 輸出上限由 200 提高為 500——密集商圈 200 筆易於截斷，500 提高截斷門檻，
  *   延遲成本經密集區實測屬可接受範圍（量測數字見 commit 說明；repo 不存放任何真實座標）。
  * - 補查 relation——美食街、百貨美食層等大型設施可能只以 relation 標記；
- *   out center 會為 relation 提供幾何中心座標供 parsePlaces 使用。 */
+ *   out center 會為 relation 提供幾何中心座標供 parsePlaces 使用。
+ * #43（OSM 資料新鮮度）：
+ * - 尾端由 out center 500 改為 out meta center 500：meta 讓回應帶回每個元素的
+ *   timestamp（最後編輯時間，ISO 8601 字串，如 "2020-01-01T00:00:00Z"），供
+ *   「舊資料徽章」判斷資料是否 ≥3 年未更新。
+ *   依 OSM Wiki「Overpass QL」out statement 節，out 的參數（meta／center／數量上限）
+ *   可任意順序組合，故 out meta center 500 同時取得後設資料、幾何中心與 500 筆上限。
+ *   （語法已依 Overpass parser 源碼與 Wiki 確認合法：output_json.cc 以 iso_string
+ *   輸出 timestamp——故它是字串而非 epoch 數字，見 parseOsmTimestamp。）
+ * - disused 過濾結論（查證＋文件化）：本查詢以 plain amenity 鍵比對
+ *   （node["amenity"~"..."]），只匹配「帶有 plain amenity 鍵」的元素。OSM 歇業慣例
+ *   是把鍵加前綴（disused:amenity、abandoned:amenity、was:amenity）並移除 plain
+ *   amenity——此類元素沒有 plain amenity 鍵，現行查詢本來就排除它們，無需改查詢。
+ *   防禦性排除 [!"disused:amenity"] 等（處理「同時帶 plain amenity＋歇業前綴鍵」的
+ *   罕見邊角）屬可選加固；因 Overpass 限流中無法實測驗證排除條件相對於
+ *   (around:) 的語法位置（probe Q4/Q5），且錯誤語法會導致整支查詢失敗（影響所有使用者），
+ *   本次採保守做法：只文件化推導、不加入未驗證的排除條件。 */
 const OVERPASS_QUERY_TEMPLATE =
   '[out:json][timeout:50];' +
   '(node["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:{RADIUS},{LAT},{LON});' +
   'way["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:{RADIUS},{LAT},{LON});' +
   'relation["amenity"~"^(restaurant|fast_food|cafe|food_court|ice_cream)$"](around:{RADIUS},{LAT},{LON}););' +
-  'out center 500;';
+  'out meta center 500;';
 
 /* 轉盤調色盤（暖色系，深淺相間提高相鄰扇形對比） */
 const WHEEL_PALETTE = [
@@ -103,6 +127,14 @@ const CANVAS_FONT = '-apple-system, "PingFang TC", "Noto Sans TC", "Microsoft Jh
 const NAV_ICON_SVG =
   '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
   '<polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
+
+/* #43：「在 OSM 修正」圖示：鉛筆（內嵌 SVG，stroke 用 currentColor 跟隨主題色）。
+ * 與 NAV_ICON_SVG 同一個原則——圖示唯一來源於此常數，清單列與結果卡由此注入。 */
+const OSM_EDIT_ICON_SVG =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M4 20l1-4L16 5l3 3L8 19l-4 1z"/>' +
+  '<path d="M13.5 7.5l3 3"/></svg>';
 
 /* --------------------------------------------------------------------------
  * 狀態
@@ -155,6 +187,40 @@ function googleMapsNavUrl(place) {
   return CONFIG.GMAPS_NAV_URL
     .replace('{LAT}', place.lat.toFixed(6))
     .replace('{LON}', place.lon.toFixed(6));
+}
+
+/** #43：「在 OSM 修正」連結——純 client 端組合，零 Overpass 依賴。
+ * place.id 已是 type/id 字串（如 node/12345），直接接上基底 URL 即為該元素
+ * 在 openstreetmap.org 的頁面；僅使用者主動點擊時開啟。用 id 而非座標，
+ * 避免連結外洩使用者位置（隱私）。 */
+function osmEditUrl(place) {
+  return CONFIG.OSM_EDIT_URL_BASE + place.id;
+}
+
+/** #43：解析 Overpass out meta 帶回的 timestamp 欄位。真實格式是 ISO 8601 字串
+ * （如 "2020-01-01T00:00:00Z"）而非 epoch 數字——OSM 官方文件（id／lat／lon／uid
+ * 為數字、其餘皆字串）與 Overpass 源碼 output_json.cc（以 iso_string 輸出）均已確認。
+ * 回傳 epoch 秒（與 isDataStale 的 editedAt*1000 慣例一致）；非字串、無法解析
+ * （Date.parse 回 NaN）或非有限值 → null（不確定即不標示，保守方向）。 */
+function parseOsmTimestamp(value) {
+  if (typeof value !== 'string') return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms / 1000 : null;
+}
+
+/** #43：資料是否「較舊」——place.editedAt（epoch 秒，由 Overpass out meta 的
+ * timestamp 欄位——ISO 8601 字串——經 parseOsmTimestamp 解析而來）距今
+ * ≥ CONFIG.STALE_DATA_YEARS 年。editedAt 缺漏或非數字（例如舊版快取沒有此欄位）
+ * 時回傳 false：不確定即不標示（保守，避免誤報）。負 ageMs（未來時間戳）同樣
+ * 回傳 false。回傳 true 時 UI 顯示固定文案「資料較舊，建議確認」——只提示資料
+ * 可能過時，不暗示店家歇業。 */
+function isDataStale(place) {
+  if (!place || typeof place.editedAt !== 'number' || !Number.isFinite(place.editedAt)) {
+    return false;
+  }
+  const ageMs = Date.now() - place.editedAt * 1000; // epoch 秒 → 毫秒
+  const thresholdMs = CONFIG.STALE_DATA_YEARS * 365.25 * 24 * 60 * 60 * 1000;
+  return ageMs >= thresholdMs;
 }
 
 /* --------------------------------------------------------------------------
@@ -646,6 +712,11 @@ function parsePlaces(json, origin) {
       cuisine: tags.cuisine || '',
       openingHours,
       openStatus: evaluateOpeningHours(openingHours, new Date()),
+      // #43：out meta 帶回的 timestamp（最後編輯時間，ISO 8601 字串）經
+      // parseOsmTimestamp 解析為 epoch 秒；缺漏或畸形時存 null——isDataStale
+      // 對 null 回傳 false（不確定即不標徽章）。其餘後設欄位（version、
+      // changeset、user、uid）一律不讀取、不儲存（最小化、隱私）。
+      editedAt: parseOsmTimestamp(el.timestamp),
       lat,
       lon,
       distance: haversineMeters(origin.lat, origin.lon, lat, lon),
@@ -1067,7 +1138,8 @@ function renderList() {
     li.className = 'place-item' + (i === listWinIdx ? ' winner' : '');
     // #18：清單列是可點擊的按鈕（點擊→定位到地圖，#5）——補上 role 與 tabindex
     // 讓鍵盤可聚焦；Enter／Space 由 bindEvents 的事件委派處理（清單重繪後仍有效）。
-    // 列內另有導航連結（.place-nav）保持原本可聚焦元素不變。
+    // 列內另有導航連結（.place-nav）與 #43「在 OSM 修正」連結（.place-osm），
+    // 保持原本可聚焦元素不變；點擊／按鍵委派會排除這兩者。
     li.setAttribute('role', 'button');
     li.tabIndex = 0;
     li.dataset.placeId = p.id;
@@ -1105,13 +1177,42 @@ function renderList() {
     nav.setAttribute('aria-label', '導航至 ' + p.name);
     nav.innerHTML = NAV_ICON_SVG;
 
+    // #43：「在 OSM 修正」圖示連結——href 由 place.id 組合（純 client 端、零
+    // Overpass 依賴；用 id 不用座標，隱私）。熱區 ≥44×44 沿用 .place-nav 的
+    // ::after 模式（#7 教訓）；與 .place-nav 之間加 margin 避免兩塊熱區重疊。
+    const osm = document.createElement('a');
+    osm.className = 'place-osm';
+    osm.href = osmEditUrl(p);
+    osm.target = '_blank';
+    osm.rel = 'noopener noreferrer';
+    osm.title = '在 OSM 修正「' + p.name + '」的資料';
+    osm.setAttribute('aria-label', '在 OSM 修正 ' + p.name);
+    osm.innerHTML = OSM_EDIT_ICON_SVG;
+
+    // #43：動作按鈕群組——鉛筆（OSM 修正）與紙飛機（導航）包進 .place-actions：
+    // 狹窄視窗（760–959px 兩欄排版）與徽章列換行時，兩顆按鈕整組一起掉到第二列，
+    // 避免被拆散成兩行各一顆。
+    const actions = document.createElement('div');
+    actions.className = 'place-actions';
+    actions.appendChild(osm);
+    actions.appendChild(nav);
+
     li.appendChild(status);
     li.appendChild(name);
     li.appendChild(meta);
-    li.appendChild(nav);
-    // 點擊清單列 → 定位到地圖（#5）；點列內導航按鈕不觸發
+    // #43：舊資料徽章——OSM 元素最後編輯距今 ≥3 年（CONFIG.STALE_DATA_YEARS）時
+    // 顯示固定文案「資料較舊，建議確認」；只提示資料可能過時，不暗示歇業。
+    if (isDataStale(p)) {
+      const stale = document.createElement('span');
+      stale.className = 'place-stale';
+      stale.textContent = '資料較舊，建議確認';
+      stale.title = '這家店的 OSM 資料已超過 ' + CONFIG.STALE_DATA_YEARS + ' 年未編輯，實際狀況可能有變，建議確認';
+      li.appendChild(stale);
+    }
+    li.appendChild(actions);
+    // 點擊清單列 → 定位到地圖（#5）；點列內導航／OSM 修正連結不觸發
     li.addEventListener('click', (e) => {
-      if (e.target.closest('.place-nav')) return;
+      if (e.target.closest('.place-nav, .place-osm')) return;
       focusPlaceOnMap(p);
     });
     ul.appendChild(li);
@@ -1498,11 +1599,29 @@ function showResult(place) {
   distBadge.textContent = '📍 ' + formatDistance(place.distance);
   badges.appendChild(distBadge);
 
+  // #43：舊資料徽章——OSM 元素最後編輯距今 ≥3 年（CONFIG.STALE_DATA_YEARS）時
+  // 顯示固定文案「資料較舊，建議確認」；只提示資料可能過時，不暗示歇業。
+  // 與清單列共用 isDataStale 判斷，文案一致。
+  if (isDataStale(place)) {
+    const staleBadge = document.createElement('span');
+    staleBadge.className = 'badge stale';
+    staleBadge.textContent = '資料較舊，建議確認';
+    staleBadge.title = '這家店的 OSM 資料已超過 ' + CONFIG.STALE_DATA_YEARS + ' 年未編輯，實際狀況可能有變，建議確認';
+    badges.appendChild(staleBadge);
+  }
+
   // 導航連結（#4）：錨點為 HTML 靜態元素；圖示與文字已於 init 由
   // NAV_ICON_SVG 注入（#20 單一來源），此處只更新目標與無障礙標籤
   const navLink = $('#result-nav');
   navLink.href = googleMapsNavUrl(place);
   navLink.setAttribute('aria-label', '在 Google 地圖導航至 ' + place.name);
+
+  // #43：「在 OSM 修正」連結（純 client 端、零 Overpass 依賴；用 id 不用座標）。
+  // 錨點為 index.html 的靜態元素 #result-osm（圖示＋文字已於 init 注入），
+  // 此處只更新目標與無障礙標籤。
+  const osmLink = $('#result-osm');
+  osmLink.href = osmEditUrl(place);
+  osmLink.setAttribute('aria-label', '在 OSM 修正 ' + place.name + ' 的資料');
 
   card.hidden = false;
 }
@@ -1651,12 +1770,13 @@ function bindEvents() {
   // #18：清單列鍵盤操作（事件委派）——清單隨抓取重繪，容器層監聽器永久有效，
   // 重繪後鍵盤操作仍然成立。Enter／Space 觸發與點擊相同動作（定位到地圖，#5）；
   // Space 須 preventDefault 阻擋頁面滾動（標準按鈕行為）。按鍵來源若是列內
-  // 導航連結（.place-nav）則不攔截，交給連結原生行為處理。
+  // 導航連結（.place-nav）或 #43「在 OSM 修正」連結（.place-osm）則不攔截，
+  // 交給連結原生行為處理。
   $('#place-list').addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     const li = e.target.closest('.place-item');
     if (!li) return;
-    if (e.target.closest('.place-nav')) return;
+    if (e.target.closest('.place-nav, .place-osm')) return;
     e.preventDefault();
     const place = state.places.find((p) => p.id === li.dataset.placeId);
     if (place) focusPlaceOnMap(place);
@@ -1784,6 +1904,8 @@ function init() {
   // 預設 hidden，注入無 FOUC 問題；noscript 路徑卡片永不顯示，
   // 空錨點無視覺影響。
   $('#result-nav').innerHTML = NAV_ICON_SVG + '<span>導航前往</span>';
+  // #43：「在 OSM 修正」圖示單一來源——同一個原則注入 #result-osm。
+  $('#result-osm').innerHTML = OSM_EDIT_ICON_SVG + '<span>在 OSM 修正</span>';
 
   renderLocationLabel();
   renderChips();

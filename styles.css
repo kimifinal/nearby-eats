@@ -472,6 +472,10 @@ h1 {
 }
 .badge.type { border-color: var(--primary); color: var(--primary); font-weight: 700; }
 .badge.status-open { border-color: var(--success); color: var(--success); font-weight: 700; }
+/* #43：舊資料徽章（結果卡）——琥珀色提示「資料可能過時、建議確認」，不暗示歇業；
+   .badge 自帶 background: var(--surface)，--amber 對 --surface 深淺主題皆達 AA
+   （淺色 #9c6500 實測約 4.9、深色 #fcc419 約 10.5）。 */
+.badge.stale { border-color: var(--amber); color: var(--amber); font-weight: 700; }
 
 /* 結果卡導航按鈕（#4） */
 .result-nav {
@@ -490,6 +494,29 @@ h1 {
 }
 .result-nav:hover { background: var(--primary); color: var(--on-primary); }
 .result-nav svg { flex: none; }
+
+/* #43：結果卡「在 OSM 修正」次要連結——與 .result-nav 並列但視覺內斂
+   （次要動作：細邊框＋--text-soft 字色，hover 才轉主色）；min-height 44px
+   確保觸控熱區（#7 教訓）。--text-soft 對結果卡漸層底深淺主題皆達 AA
+   （#39/#37 已盤點：淺色 --primary-soft 4.603、--surface-2 5.099）。 */
+.result-osm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  margin-left: 8px;
+  min-height: 44px;
+  padding: 0 18px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-soft);
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.result-osm:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
+.result-osm svg { flex: none; }
 
 /* ---------- 狀態列 / 載入 ---------- */
 .status {
@@ -629,6 +656,81 @@ h1 {
 .place-nav:hover { border-color: var(--primary); background: var(--primary-soft); }
 .place-nav svg { display: block; }
 
+/* #43：清單列「在 OSM 修正」圖示按鈕——與 .place-nav 同幾何（30×30 視覺、
+   ::after inset:-8px 熱區 44×44，#7 教訓；border-box 下包含塊為 padding box
+   28×28，故 inset:-8px 得 28+16=44）。margin-right 8px 拉開與 .place-nav 的
+   距離：兩個 ::after 各向外延 8px，若僅靠 .place-actions 的 8px gap，兩塊熱區
+   會在 gap 內重疊（重疊區歸繪製在後的 .place-nav）；加 margin 後兩視覺邊相距
+   8+8=16px，各延 7px 後中間尚餘 2px 間隙（16−7−7＝2），熱區不重疊亦不留多餘
+   空距。 */
+.place-osm {
+  position: relative;
+  flex: none;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  margin-right: 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-soft);
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.place-osm::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+.place-osm:hover { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
+.place-osm svg { display: block; }
+
+/* #43：舊資料徽章（清單列）——compact 琥珀色 pill；自帶 background: var(--surface)
+   使 --amber 字色對比不受列底色（含中選列 --primary-soft）影響（淺色實測約 4.9、
+   深色約 10.5，皆達 AA）。非互動元素，無需熱區。 */
+.place-stale {
+  flex: none;
+  align-self: center;
+  border: 1px solid var(--amber);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--amber);
+  background: var(--surface);
+  white-space: nowrap;
+}
+/* #43：含舊資料徽章的列在狹窄面板（2 欄排版下的窄清單、手機）一行塞不下
+   「徽章＋兩個圖示按鈕」實測會水平溢出——只對這類列放行 wrap：塞不下時
+   徽章與動作按鈕整組掉到第二列、靠右對齊（與單列列的圖示位置一致）；
+   店名與 meta 保有第一列、不被壓到換行。非徽章列行為完全不變。
+   :has() 不受支援的舊瀏覽器忽略本規則、退回單列（優雅降級）。 */
+.place-item:has(.place-stale) {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+/* #43：動作按鈕群組——鉛筆與紙飛機保持為一組（換行時整組掉到第二列靠右，
+   不致被拆散成兩行各一顆）；垂直置中與原本兩顆按鈕各自的 align-self 一致。 */
+.place-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  align-self: center;
+}
+/* #43：760–959px 視窗採兩欄排版、清單面板狹窄（實測：連短 meta 的列店名都會
+   被擠到換行）——此窗口放行整列 wrap：店名與 meta 保在第一列（店名回復原有
+   寬度）、動作按鈕群組掉到第二列靠右；含徽章的列則由上一條 :has() 規則同樣
+   處理。≥960px 與 <760px 面板足夠寬、行為不變。 */
+@media (min-width: 760px) and (max-width: 959px) {
+  .place-item {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
+
 /* 營業狀態指示（#3）：🟢＝營業中；❓＝營業時間未知 */
 .place-status {
   flex: none;
@@ -645,6 +747,10 @@ h1 {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* #43：提高 shrink 權重——列內新增舊資料徽章後，空間不足時讓 meta 先讓位、
+     店名不被壓到換行（落實上面「優先截斷這裡、保住店名」的原有設計意向；
+     僅影響溢出的列，未溢出的列行為不變）。 */
+  flex-shrink: 6;
 }
 
 .place-item.winner .place-meta { color: var(--text); }

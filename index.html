@@ -83,6 +83,9 @@
             <div id="result-badges" class="badges"></div>
             <!-- #20：圖示與文字由 app.js 於 init 以 NAV_ICON_SVG 注入（單一來源），此處不再內嵌 SVG -->
             <a id="result-nav" class="result-nav" href="#" target="_blank" rel="noopener noreferrer"></a>
+            <!-- #43：「在 OSM 修正」次要連結——href 由 showResult 以 place.id 組合（純 client、零 Overpass 依賴）；
+                 圖示與文字由 app.js 於 init 以 OSM_EDIT_ICON_SVG 注入（單一來源） -->
+            <a id="result-osm" class="result-osm" href="#" target="_blank" rel="noopener noreferrer"></a>
           </div>
 
           <div id="status" class="status" role="status"></div>
